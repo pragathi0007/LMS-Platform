@@ -501,7 +501,7 @@ router.post('/avatar', uploadAvatar.single('avatar'), async (req, res, next) => 
     const user = await AccountModel.findByIdAndUpdate(
       req.auth.id,
       { $set: { avatarUrl } },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!user) return res.status(404).json({ message: 'Account could not be found.' })
 
@@ -522,7 +522,7 @@ router.delete('/avatar', async (req, res, next) => {
     const user = await AccountModel.findByIdAndUpdate(
       req.auth.id,
       { $set: { avatarUrl: '' } },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!user) return res.status(404).json({ message: 'Account could not be found.' })
 

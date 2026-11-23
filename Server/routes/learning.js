@@ -849,7 +849,7 @@ async function getQuizAttemptState(key, now = new Date()) {
             lockedUntil,
           },
         },
-        { new: true, upsert: true, setDefaultsOnInsert: true },
+        { returnDocument: 'after', upsert: true, setDefaultsOnInsert: true },
       ).lean()
     } catch (error) {
       if (error?.code !== 11000) throw error
@@ -865,7 +865,7 @@ async function getQuizAttemptState(key, now = new Date()) {
         $set: { attemptsUsed: 0, lockedUntil: null },
         $inc: { cycleNumber: 1 },
       },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean()
     state = resetState || await QuizAttemptState.findOne(key).lean()
   }
@@ -891,7 +891,7 @@ async function reserveQuizAttempt(key, now = new Date()) {
       ],
     },
     { $inc: { attemptsUsed: 1 } },
-    { new: true },
+    { returnDocument: 'after' },
   ).lean()
   if (reservedState) return { state: reservedState, attemptNumber: reservedState.attemptsUsed }
 
@@ -1220,7 +1220,7 @@ export async function processAssignmentGradingJob(submission) {
         gradingNextRetryAt: '',
       },
     },
-    { new: true, runValidators: true },
+    { returnDocument: 'after', runValidators: true },
   )
   if (!updatedSubmission) throw new Error('The assignment evaluation could not be saved.')
 
@@ -2324,7 +2324,7 @@ router.post('/courses/:courseId/quizzes/:quizId/attempts/:attemptId/submit', ...
           submittedAt,
         },
       },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     )
     if (!submittedAttempt) {
       return res.status(409).json({ message: 'This quiz attempt has already been submitted.' })
@@ -2338,7 +2338,7 @@ router.post('/courses/:courseId/quizzes/:quizId/attempts/:attemptId/submit', ...
             ? { passed: true, lockedUntil: null }
             : { lockedUntil: new Date(submittedAt.getTime() + quizAttemptCooldownMs) },
         },
-        { new: true },
+        { returnDocument: 'after' },
       ).lean() || await QuizAttemptState.findOne(stateKey).lean()
     }
     if (!updatedState) throw new Error('Quiz attempt state could not be updated after submission.')
@@ -2572,7 +2572,7 @@ router.post('/assignment-submissions/:submissionId/human-review-requests', ...re
           },
         },
       },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     )
     if (!submission) {
       return res.status(409).json({ message: 'A human re-evaluation can only be requested once after AI grading.' })

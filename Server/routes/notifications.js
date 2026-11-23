@@ -237,7 +237,7 @@ router.patch('/:notificationId/read', authenticate, requireRoles('main_admin', '
     const update = req.auth.role === 'main_admin'
       ? { $addToSet: { readBy: req.auth.id } }
       : { $set: { readAt: new Date() } }
-    const notification = await Notification.findOneAndUpdate(filter, update, { new: true })
+    const notification = await Notification.findOneAndUpdate(filter, update, { returnDocument: 'after' })
     if (!notification) return res.status(404).json({ message: 'The notification was not found.' })
     if (req.auth.role === 'main_admin') return res.json({ isRead: true })
     return res.json({
@@ -259,7 +259,7 @@ router.delete('/:notificationId', authenticate, requireRoles('student'), async (
     const notification = await Notification.findOneAndUpdate(
       { _id: notificationId, ...getNotificationScope(req) },
       { $set: { deletedAt: new Date() } },
-      { new: true },
+      { returnDocument: 'after' },
     ).lean()
     if (!notification) return res.status(404).json({ message: 'The notification was not found.' })
     return res.json({ deleted: true })

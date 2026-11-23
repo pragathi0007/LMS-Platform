@@ -402,7 +402,7 @@ router.post('/registration/email/send', async (req, res, next) => {
       verification = await RegistrationEmailVerification.findOneAndUpdate(
         { _id: verification._id, lastSentAt: previousLastSentAt, consumedAt: null },
         { $set: verificationData },
-        { new: true },
+        { returnDocument: 'after' },
       )
       if (!verification) {
         return res.status(429).json({
@@ -513,7 +513,7 @@ router.post('/registration/email/verify', async (req, res, next) => {
           attempts: { $lt: registrationEmailMaxAttempts },
         },
         { $inc: { attempts: 1 } },
-        { new: true },
+        { returnDocument: 'after' },
       )
       if (!updated || updated.attempts >= registrationEmailMaxAttempts) {
         await RegistrationEmailVerification.updateOne(
@@ -542,7 +542,7 @@ router.post('/registration/email/verify', async (req, res, next) => {
           cleanupAt: new Date(now.getTime() + registrationEmailCleanupLifetimeMs),
         },
       },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!verified) {
       return res.status(400).json({ message: 'This verification code is no longer valid. Please request a new code.' })
@@ -671,7 +671,7 @@ router.post('/register', async (req, res, next) => {
             invalidatedAt: null,
           },
           { $set: { consumedAt: new Date() } },
-          { new: true, session },
+          { returnDocument: 'after', session },
         )
         if (!verifiedEmail) {
           const error = new Error('Please verify this email address before creating an account.')
@@ -744,7 +744,7 @@ router.post('/register', async (req, res, next) => {
                 registrationStatus: account.status === 'active' ? 'approved' : 'awaiting_approval',
               },
             },
-            { new: true, session },
+            { returnDocument: 'after', session },
           )
           if (!referral) {
             const error = new Error('This referral code is invalid, expired, or already used.')
@@ -1284,7 +1284,7 @@ router.post('/activate', async (req, res, next) => {
         $set: { passwordHash, status: 'active', isActive: true },
         $unset: { activationTokenHash: '', activationTokenExpiresAt: '' },
       },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     ).select('fullName email username role status collegeId')
 
     if (!account) {

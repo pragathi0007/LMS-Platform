@@ -3615,7 +3615,7 @@ test('admin course updates retain the course document and preserve legacy assign
     assert.equal(update.$set.quizzes[0].title, 'Legacy quiz')
     assert.equal(update.$set.quizzes[0]._id, '68a000000000000000000022')
     assert.equal(update.$set.quizzes[0].questions[0]._id, '68a000000000000000000023')
-    assert.equal(options.new, true)
+    assert.equal(options.returnDocument, 'after')
     assert.equal(options.runValidators, true)
   } finally {
     for (const restore of restores.reverse()) restore()

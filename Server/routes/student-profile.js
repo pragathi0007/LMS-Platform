@@ -377,7 +377,7 @@ router.patch('/', ...requireStudent, async (req, res, next) => {
       updatedUser = await AccountModel.findByIdAndUpdate(
         req.auth.id,
         { $set: accountUpdates },
-        { new: true },
+        { returnDocument: 'after' },
       ).lean()
     } else {
       updatedUser = await AccountModel.findById(req.auth.id).lean()
@@ -456,7 +456,7 @@ router.post('/avatar', ...requireStudent, uploadAvatar.single('avatar'), async (
     const user = await AccountModel.findByIdAndUpdate(
       req.auth.id,
       { $set: { avatarUrl } },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!user) return res.status(404).json({ message: 'Account could not be found.' })
 
@@ -478,7 +478,7 @@ router.delete('/avatar', ...requireStudent, async (req, res, next) => {
     const user = await AccountModel.findByIdAndUpdate(
       req.auth.id,
       { $set: { avatarUrl: '' } },
-      { new: true },
+      { returnDocument: 'after' },
     )
     if (!user) return res.status(404).json({ message: 'Account could not be found.' })
 

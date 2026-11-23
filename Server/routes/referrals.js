@@ -162,7 +162,7 @@ router.post('/generate', ...requireExternalUser, async (req, res, next) => {
       const limit = await ReferralCodeUserLimit.findOneAndUpdate(
         { generatedBy, count: { $lt: userGenerationLimit } },
         { $inc: { count: 1 } },
-        { new: true, session },
+        { returnDocument: 'after', session },
       )
       if (!limit) {
         throw createRequestError(429, 'You have reached the overall limit of 20 referral codes.')

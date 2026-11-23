@@ -60,7 +60,7 @@ export function createAssignmentGradingWorker({
           },
           $unset: { gradingNextRetryAt: '' },
         },
-        { new: true, sort: { submittedAt: 1, _id: 1 }, runValidators: true },
+        { returnDocument: 'after', sort: { submittedAt: 1, _id: 1 }, runValidators: true },
       ).select('+fileData +gradingLeaseToken')
 
       if (!submission) return

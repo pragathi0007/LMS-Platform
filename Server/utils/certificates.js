@@ -243,7 +243,7 @@ export async function issueCertificateIfEligible({ userId, studentName, enrollme
           requirementSnapshot: activitySnapshot,
         },
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true },
     ).lean()
     if (!certificate) throw new Error('The certificate could not be issued.')
     await createStudentNotification({

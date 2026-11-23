@@ -228,7 +228,7 @@ async function ensureCertificateImageOnCloudinary(template) {
     const savedTemplate = await CertificateTemplate.findByIdAndUpdate(
       template._id,
       { $set: uploaded },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     ).lean()
     if (!savedTemplate) throw new Error('The active certificate template could not be saved.')
     return { ...template, ...uploaded }
@@ -340,7 +340,7 @@ router.post('/certificate-template', ...requireAdmin, receiveCertificateTemplate
     const activeTemplate = await CertificateTemplate.findOneAndUpdate(
       { _id: 'default' },
       { $set: { activeTemplateId: templateId, updatedBy: req.auth.id } },
-      { upsert: true, new: true, runValidators: true, setDefaultsOnInsert: true },
+      { upsert: true, returnDocument: 'after', runValidators: true, setDefaultsOnInsert: true },
     )
     return res.json({
       configured: true,
@@ -515,7 +515,7 @@ router.patch('/assignment-human-reviews/:submissionId/start', ...requireAdmin, a
     const submission = await AssignmentSubmission.findOneAndUpdate(
       { _id: submissionId, gradingStatus: 'Re-evaluation Requested' },
       { $set: { gradingStatus: 'Human Review' } },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     ).select('-fileData').lean()
     if (!submission) {
       const current = await AssignmentSubmission.findById(submissionId).select('gradingStatus').lean()
@@ -635,7 +635,7 @@ router.put('/assignment-human-reviews/:submissionId/result', ...requireAdmin, as
           ...(!lockoutStartedAt ? { lockoutStartedAt: '', lockoutUntil: '' } : {}),
         },
       },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     ).select('-fileData').lean()
     if (!updatedSubmission) {
       return res.status(409).json({ message: 'This human review has already been completed.' })
@@ -2075,7 +2075,7 @@ router.put('/courses/:courseId', ...requireAdmin, async (req, res, next) => {
     if (result.value.status === 'published' && !hasPublishableContent(result.value)) {
       return res.status(400).json({ message: 'Add at least one module and one lesson before publishing.' })
     }
-    const course = await Course.findByIdAndUpdate(courseId, { $set: result.value }, { new: true, runValidators: true })
+    const course = await Course.findByIdAndUpdate(courseId, { $set: result.value }, { returnDocument: 'after', runValidators: true })
     if (!course) return res.status(404).json({ message: 'The course was not found.' })
     if (course.status === 'published') await notifyEnrolledStudentsOfCourseUpdate(course)
     return res.json({ message: 'Course updated successfully.', course })
@@ -2095,7 +2095,7 @@ router.patch('/courses/:courseId/status', ...requireAdmin, async (req, res, next
     if (status === 'published' && !hasPublishableContent(existing)) {
       return res.status(400).json({ message: 'Add at least one module and one lesson before publishing.' })
     }
-    const course = await Course.findByIdAndUpdate(courseId, { $set: { status } }, { new: true, runValidators: true })
+    const course = await Course.findByIdAndUpdate(courseId, { $set: { status } }, { returnDocument: 'after', runValidators: true })
     if (!course) return res.status(404).json({ message: 'The course was not found.' })
     if (status === 'published') await notifyEnrolledStudentsOfCourseUpdate(course)
     return res.json({ message: status === 'published' ? 'Course published.' : 'Course moved to drafts.', course })
@@ -3212,7 +3212,7 @@ router.patch('/colleges/:collegeId/sub-admins/:subAdminId/student-limit', ...req
         role: 'college_admin',
       },
       { $set: { studentLimit } },
-      { new: true, runValidators: true },
+      { returnDocument: 'after', runValidators: true },
     )
       .select('fullName email username studentLimit')
       .lean()
@@ -3380,7 +3380,7 @@ router.patch('/independent-students/:studentId/approval', ...requireAdmin, async
                 },
                 $unset: { approvedAt: '', approvedBy: '' },
               },
-          { new: true, runValidators: true, session },
+          { returnDocument: 'after', runValidators: true, session },
         ).lean()
         if (!student) {
           const exists = await Student.exists({
