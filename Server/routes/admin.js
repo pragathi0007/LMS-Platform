@@ -45,13 +45,21 @@ import {
 import { generateQuizQuestions } from '../utils/quiz-question-generator.js'
 import { parseStudentCsv } from '../utils/student-csv.js'
 import { toMongoBuffer } from '../utils/mongo-binary.js'
-import { getActiveCertificateTemplateId, issueCertificateIfEligible } from '../utils/certificates.js'
+import {
+  getActiveCertificateTemplateId,
+  issueCertificateIfEligible,
+} from '../utils/certificates.js'
 import {
   calculateCourseActivityProgress,
   recalculateEnrollmentCourseProgress,
   summarizeCourseProgress,
 } from '../utils/course-progress.js'
 import { createStudentNotification } from '../utils/student-notifications.js'
+import {
+  calculateAssignmentAcademicResult,
+  getAssignmentAcademicResult,
+} from '../utils/assignment-result.js'
+import { getAssignmentAttemptState } from '../utils/assignment-attempts.js'
 
 const router = Router()
 const requireAdmin = [authenticate, requireRoles('main_admin')]
@@ -349,29 +357,43 @@ router.post('/certificate-template', ...requireAdmin, receiveCertificateTemplate
 
 router.get('/assignment-submissions', ...requireAdmin, async (req, res, next) => {
   try {
-    const includeReviewed = req.query.scope === 'all'
-    const submissionQuery = AssignmentSubmission.find(
-      includeReviewed ? {} : { reviewStatus: { $in: ['pending', null] } },
-    )
-      .select('userId enrollmentId courseId assignmentId fileName contentType fileSize submittedAt reviewStatus')
+    if (req.query.scope !== 'all') return res.json({ submissions: [] })
+    const submissionQuery = AssignmentSubmission.find({})
+      .select('userId enrollmentId courseId assignmentId fileName contentType fileSize submittedAt reviewStatus gradingStatus gradingError attemptNumber evaluatedAt aiEvaluation humanReviewRequest humanEvaluation finalMarks finalFeedback marksObtained scorePercentage academicStatus lockoutUntil')
       .sort({ submittedAt: -1 })
-    if (!includeReviewed) submissionQuery.limit(200)
+    submissionQuery.limit(200)
     const submissions = await submissionQuery.lean()
     const userIds = [...new Set(submissions.map((submission) => String(submission.userId)))]
     const courseIds = [...new Set(submissions.map((submission) => String(submission.courseId)))]
-    const [independentStudents, collegeStudents, courses] = await Promise.all([
+    const enrollmentIds = [...new Set(submissions.map((submission) => String(submission.enrollmentId)))]
+    const assignmentIds = [...new Set(submissions.map((submission) => String(submission.assignmentId)))]
+    const [independentStudents, collegeStudents, courses, attemptHistory] = await Promise.all([
       Student.find({ _id: { $in: userIds } }).select('fullName email').lean(),
       CollegeStudent.find({ _id: { $in: userIds } }).select('fullName email').lean(),
       Course.find({ _id: { $in: courseIds } }).select('title modules.contentItems assignments').lean(),
+      AssignmentSubmission.find({
+        enrollmentId: { $in: enrollmentIds },
+        assignmentId: { $in: assignmentIds },
+      })
+        .select('_id enrollmentId assignmentId submittedAt attemptNumber gradingStatus gradingError evaluatedAt aiEvaluation humanEvaluation finalMarks marksObtained academicStatus lockoutUntil')
+        .sort({ submittedAt: -1, _id: -1 })
+        .lean(),
     ])
     const studentsById = new Map([...independentStudents, ...collegeStudents].map((student) => [String(student._id), student]))
     const coursesById = new Map(courses.map((course) => [String(course._id), course]))
+    const historyByKey = new Map()
+    for (const attempt of attemptHistory) {
+      const key = `${attempt.enrollmentId}:${attempt.assignmentId}`
+      historyByKey.set(key, [...(historyByKey.get(key) || []), attempt])
+    }
     return res.json({
       submissions: submissions.filter((submission) => (
         studentsById.has(String(submission.userId))
       )).map((submission) => {
         const student = studentsById.get(String(submission.userId))
         const course = coursesById.get(String(submission.courseId))
+        const history = historyByKey.get(`${submission.enrollmentId}:${submission.assignmentId}`) || [submission]
+        const assignment = getReportAssignment(course, submission.assignmentId)
         return {
           id: String(submission._id),
           studentName: student?.fullName || 'Student name unavailable',
@@ -385,8 +407,284 @@ router.get('/assignment-submissions', ...requireAdmin, async (req, res, next) =>
           fileSize: submission.fileSize,
           submittedAt: submission.submittedAt,
           reviewStatus: submission.reviewStatus || 'pending',
+          gradingStatus: submission.gradingStatus,
+          attemptNumber: submission.attemptNumber,
+          academicStatus: getAssignmentAcademicResult(submission, assignment?.maximumMarks)?.academicStatus
+            || submission.academicStatus,
+          attemptState: getAssignmentAttemptState(history, assignment?.maximumMarks),
+          attemptHistory: history,
+          aiEvaluation: submission.aiEvaluation,
+          humanReviewRequest: submission.humanReviewRequest,
+          humanEvaluation: submission.humanEvaluation,
+          marksObtained: submission.marksObtained,
+          finalMarks: submission.finalMarks,
+          finalFeedback: submission.finalFeedback,
         }
       }),
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+router.get('/assignment-human-reviews', ...requireAdmin, async (_req, res, next) => {
+  try {
+    const submissions = await AssignmentSubmission.find({
+      gradingStatus: { $in: ['Re-evaluation Requested', 'Human Review'] },
+    })
+      .select('userId enrollmentId courseId assignmentId fileName contentType fileSize submittedAt attemptNumber gradingStatus aiEvaluation humanReviewRequest')
+      .sort({ 'humanReviewRequest.requestedAt': 1 })
+      .limit(200)
+      .lean()
+    const userIds = [...new Set(submissions.map(({ userId }) => String(userId)))]
+    const courseIds = [...new Set(submissions.map(({ courseId }) => String(courseId)))]
+    const enrollmentIds = [...new Set(submissions.map(({ enrollmentId }) => String(enrollmentId)))]
+    const assignmentIds = [...new Set(submissions.map(({ assignmentId }) => String(assignmentId)))]
+    const [independentStudents, collegeStudents, courses, attemptHistory] = await Promise.all([
+      Student.find({ _id: { $in: userIds } }).select('fullName email').lean(),
+      CollegeStudent.find({ _id: { $in: userIds } }).select('fullName email').lean(),
+      Course.find({ _id: { $in: courseIds } }).select('title modules.contentItems assignments').lean(),
+      AssignmentSubmission.find({
+        enrollmentId: { $in: enrollmentIds },
+        assignmentId: { $in: assignmentIds },
+      })
+        .select('_id enrollmentId assignmentId submittedAt attemptNumber gradingStatus gradingError evaluatedAt aiEvaluation humanEvaluation finalMarks marksObtained academicStatus lockoutUntil')
+        .sort({ submittedAt: -1, _id: -1 })
+        .lean(),
+    ])
+    const studentsById = new Map([...independentStudents, ...collegeStudents].map((student) => [String(student._id), student]))
+    const coursesById = new Map(courses.map((course) => [String(course._id), course]))
+    const historyByKey = new Map()
+    for (const attempt of attemptHistory) {
+      const key = `${attempt.enrollmentId}:${attempt.assignmentId}`
+      historyByKey.set(key, [...(historyByKey.get(key) || []), attempt])
+    }
+    return res.json({
+      reviews: submissions.map((submission) => {
+        const student = studentsById.get(String(submission.userId))
+        const course = coursesById.get(String(submission.courseId))
+        const assignment = getReportAssignment(course, submission.assignmentId)
+        const history = historyByKey.get(`${submission.enrollmentId}:${submission.assignmentId}`) || [submission]
+        return {
+          id: String(submission._id),
+          studentName: student?.fullName || 'Student name unavailable',
+          studentEmail: student?.email || '',
+          courseName: course?.title || 'Course unavailable',
+          assignmentName: assignment?.assignmentName || 'Assignment unavailable',
+          instructions: assignment?.instructions || '',
+          maximumMarks: assignment?.maximumMarks ?? submission.aiEvaluation?.maximumMarks ?? null,
+          rubric: assignment?.rubric || [],
+          fileName: submission.fileName,
+          contentType: submission.contentType,
+          fileSize: submission.fileSize,
+          submittedAt: submission.submittedAt,
+          gradingStatus: submission.gradingStatus,
+          attemptNumber: submission.attemptNumber,
+          attemptState: getAssignmentAttemptState(
+            history,
+            assignment?.maximumMarks ?? submission.aiEvaluation?.maximumMarks,
+          ),
+          attemptHistory: history.map((attempt) => ({
+            id: String(attempt._id),
+            attemptNumber: attempt.attemptNumber,
+            submittedAt: attempt.submittedAt,
+            gradingStatus: attempt.gradingStatus,
+            aiEvaluation: attempt.aiEvaluation,
+            humanEvaluation: attempt.humanEvaluation,
+            finalMarks: attempt.finalMarks,
+            marksObtained: attempt.marksObtained,
+            academicStatus: attempt.academicStatus,
+          })),
+          aiEvaluation: submission.aiEvaluation,
+          humanReviewRequest: submission.humanReviewRequest,
+          fileUrl: `/admin/assignment-submissions/${submission._id}/download`,
+        }
+      }),
+    })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+router.patch('/assignment-human-reviews/:submissionId/start', ...requireAdmin, async (req, res, next) => {
+  try {
+    const { submissionId } = req.params
+    if (!mongoose.isValidObjectId(submissionId)) {
+      return res.status(400).json({ message: 'Select a valid assignment submission.' })
+    }
+    const submission = await AssignmentSubmission.findOneAndUpdate(
+      { _id: submissionId, gradingStatus: 'Re-evaluation Requested' },
+      { $set: { gradingStatus: 'Human Review' } },
+      { new: true, runValidators: true },
+    ).select('-fileData').lean()
+    if (!submission) {
+      const current = await AssignmentSubmission.findById(submissionId).select('gradingStatus').lean()
+      if (!current) return res.status(404).json({ message: 'The assignment submission was not found.' })
+      return res.status(409).json({ message: 'This human re-evaluation is already in progress or complete.' })
+    }
+    return res.json({ gradingStatus: submission.gradingStatus })
+  } catch (error) {
+    return next(error)
+  }
+})
+
+router.put('/assignment-human-reviews/:submissionId/result', ...requireAdmin, async (req, res, next) => {
+  try {
+    const { submissionId } = req.params
+    const { marks, feedback, criteria } = req.body ?? {}
+    if (!mongoose.isValidObjectId(submissionId)) {
+      return res.status(400).json({ message: 'Select a valid assignment submission.' })
+    }
+    if (
+      typeof marks !== 'number'
+      || !Number.isFinite(marks)
+      || typeof feedback !== 'string'
+      || !feedback.trim()
+      || feedback.length > 5000
+      || !Array.isArray(criteria)
+    ) {
+      return res.status(400).json({ message: 'Enter valid final marks, criterion marks, and feedback.' })
+    }
+    const submission = await AssignmentSubmission.findOne({
+      _id: submissionId,
+      gradingStatus: 'Human Review',
+    }).select('userId enrollmentId courseId assignmentId attemptNumber aiEvaluation').lean()
+    if (!submission?.aiEvaluation) {
+      return res.status(submission ? 409 : 404).json({
+        message: submission
+          ? 'The original AI evaluation is unavailable for human review.'
+          : 'The assignment submission is not in human review.',
+      })
+    }
+    const maximumMarks = submission.aiEvaluation.maximumMarks
+    if (marks < 0 || marks > maximumMarks || criteria.length !== submission.aiEvaluation.criteria.length) {
+      return res.status(400).json({ message: `Final marks and criteria must remain within ${maximumMarks} marks.` })
+    }
+    let criteriaTotal = 0
+    const normalizedCriteria = criteria.map((criterion, index) => {
+      const original = submission.aiEvaluation.criteria[index]
+      if (
+        !criterion
+        || typeof criterion.name !== 'string'
+        || criterion.name !== original.name
+        || typeof criterion.marks !== 'number'
+        || !Number.isFinite(criterion.marks)
+        || criterion.marks < 0
+        || criterion.marks > original.maximumMarks
+        || typeof criterion.feedback !== 'string'
+        || !criterion.feedback.trim()
+        || criterion.feedback.length > 2000
+      ) return null
+      criteriaTotal += criterion.marks
+      return {
+        name: original.name,
+        marks: criterion.marks,
+        maximumMarks: original.maximumMarks,
+        feedback: criterion.feedback.trim(),
+      }
+    })
+    if (normalizedCriteria.some((criterion) => !criterion) || Math.abs(criteriaTotal - marks) > 1e-6) {
+      return res.status(400).json({ message: 'Human criterion marks must match the final marks and AI criterion maximums.' })
+    }
+
+    const evaluatedAt = new Date()
+    const humanEvaluation = {
+      totalMarks: marks,
+      maximumMarks,
+      criteria: normalizedCriteria,
+      strengths: [],
+      improvements: [],
+      overallFeedback: feedback.trim(),
+      evaluatedAt,
+      evaluatorId: new mongoose.Types.ObjectId(req.auth.id),
+    }
+    const academicResult = calculateAssignmentAcademicResult(marks, maximumMarks)
+    if (!academicResult) {
+      return res.status(400).json({ message: 'Final marks must be between zero and the assignment maximum.' })
+    }
+    const lockoutStartedAt = academicResult.academicStatus === 'Failed'
+      && submission.attemptNumber === 3
+      ? evaluatedAt
+      : null
+    const finalResultFields = {
+      gradingStatus: 'Final Result',
+      humanEvaluation,
+      finalMarks: marks,
+      finalFeedback: feedback.trim(),
+      marksObtained: marks,
+      ...academicResult,
+      feedback: feedback.trim(),
+      evaluationStatus: 'evaluated',
+      correctness: marks === maximumMarks ? 'correct' : marks > 0 ? 'partially_correct' : 'incorrect',
+      evaluatedAt,
+      evaluatorId: humanEvaluation.evaluatorId,
+      reviewStatus: 'approved',
+      reviewedAt: evaluatedAt,
+      reviewedBy: humanEvaluation.evaluatorId,
+      ...(lockoutStartedAt ? {
+        lockoutStartedAt,
+        lockoutUntil: new Date(lockoutStartedAt.getTime() + 24 * 60 * 60 * 1000),
+      } : {}),
+    }
+    const updatedSubmission = await AssignmentSubmission.findOneAndUpdate(
+      { _id: submission._id, gradingStatus: 'Human Review' },
+      {
+        $set: finalResultFields,
+        $unset: {
+          activeSubmissionKey: '',
+          ...(!lockoutStartedAt ? { lockoutStartedAt: '', lockoutUntil: '' } : {}),
+        },
+      },
+      { new: true, runValidators: true },
+    ).select('-fileData').lean()
+    if (!updatedSubmission) {
+      return res.status(409).json({ message: 'This human review has already been completed.' })
+    }
+
+    const enrollment = await Enrollment.findById(updatedSubmission.enrollmentId)
+      .populate('courseId', 'title modules assignments quizzes generateCertificate')
+      .lean()
+    if (enrollment?.courseId) {
+      const progress = await recalculateEnrollmentCourseProgress({
+        enrollment,
+        course: enrollment.courseId,
+      })
+      if (progress.isComplete) {
+        const student = await Student.findById(updatedSubmission.userId).select('fullName').lean()
+          || await CollegeStudent.findById(updatedSubmission.userId).select('fullName').lean()
+        if (student?.fullName?.trim()) {
+          await issueCertificateIfEligible({
+            userId: updatedSubmission.userId,
+            studentName: student.fullName,
+            enrollment,
+            course: enrollment.courseId,
+          })
+        }
+      }
+    }
+
+    await createStudentNotification({
+      recipientId: updatedSubmission.userId,
+      eventKey: `assignment-human-review-completed:${updatedSubmission._id}`,
+      type: 'assignment_human_review_completed',
+      title: 'Human re-evaluation complete',
+      message: `Your final result is ${marks} out of ${maximumMarks}.`,
+      link: '/student/assignments',
+      metadata: {
+        courseId: String(updatedSubmission.courseId),
+        assignmentId: String(updatedSubmission.assignmentId),
+        submissionId: String(updatedSubmission._id),
+      },
+    })
+    return res.json({
+      submission: {
+        gradingStatus: updatedSubmission.gradingStatus,
+        finalMarks: updatedSubmission.finalMarks,
+        scorePercentage: updatedSubmission.scorePercentage,
+        academicStatus: updatedSubmission.academicStatus,
+        finalFeedback: updatedSubmission.finalFeedback,
+        humanEvaluation: updatedSubmission.humanEvaluation,
+      },
     })
   } catch (error) {
     return next(error)
@@ -410,78 +708,13 @@ router.get('/assignment-submissions/:submissionId/download', ...requireAdmin, as
   }
 })
 
-router.patch('/assignment-submissions/:submissionId/review', ...requireAdmin, async (req, res, next) => {
-  try {
-    const { submissionId } = req.params
-    const { reviewStatus, reviewComment = '' } = req.body ?? {}
-    if (!mongoose.isValidObjectId(submissionId)) {
-      return res.status(400).json({ message: 'Select a valid assignment submission.' })
-    }
-    if (!['approved', 'rejected'].includes(reviewStatus)) {
-      return res.status(400).json({ message: 'Choose approved or rejected for the assignment review.' })
-    }
-    if (typeof reviewComment !== 'string' || reviewComment.length > 1000) {
-      return res.status(400).json({ message: 'The review comment must be 1,000 characters or fewer.' })
-    }
-    const submission = await AssignmentSubmission.findByIdAndUpdate(
-      submissionId,
-      {
-        $set: {
-          reviewStatus,
-          reviewComment: reviewComment.trim(),
-          reviewedAt: new Date(),
-          reviewedBy: req.auth.id,
-        },
-      },
-      { new: true, runValidators: true },
-    )
-    if (!submission) return res.status(404).json({ message: 'The assignment submission was not found.' })
-
-    const enrollment = await Enrollment.findById(submission.enrollmentId)
-      .populate('courseId', 'title modules assignments quizzes generateCertificate')
-      .lean()
-    if (
-      enrollment
-      && enrollment.status !== 'cancelled'
-      && String(enrollment.userId) === String(submission.userId)
-      && String(enrollment.courseId?._id) === String(submission.courseId)
-    ) {
-      await recalculateEnrollmentCourseProgress({ enrollment, course: enrollment.courseId })
-      if (reviewStatus === 'approved') {
-        const student = await Student.findById(submission.userId).select('fullName').lean()
-          || await CollegeStudent.findById(submission.userId).select('fullName').lean()
-        if (student?.fullName?.trim()) {
-          await issueCertificateIfEligible({
-            userId: submission.userId,
-            studentName: student.fullName,
-            enrollment,
-            course: enrollment.courseId,
-          })
-        }
-      }
-    }
-
-    await createStudentNotification({
-      recipientId: submission.userId,
-      eventKey: `assignment-review:${submission._id}:${reviewStatus}:${submission.reviewedAt.getTime()}`,
-      type: reviewStatus === 'approved' ? 'assignment_approved' : 'assignment_rejected',
-      title: reviewStatus === 'approved' ? 'Assignment approved' : 'Assignment needs changes',
-      message: reviewStatus === 'approved'
-        ? 'Your assignment submission was approved.'
-        : 'Your assignment submission was rejected. You can review it and resubmit your work.',
-      link: '/student/assignments',
-      metadata: {
-        courseId: String(submission.courseId),
-        assignmentId: String(submission.assignmentId),
-        submissionId: String(submission._id),
-        reviewStatus,
-      },
-    })
-
-    return res.json({ reviewStatus: submission.reviewStatus, reviewedAt: submission.reviewedAt })
-  } catch (error) {
-    return next(error)
+router.patch('/assignment-submissions/:submissionId/review', ...requireAdmin, (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.submissionId)) {
+    return res.status(400).json({ message: 'Select a valid assignment submission.' })
   }
+  return res.status(410).json({
+    message: 'Routine assignment approval is disabled. Human review is available only after a student requests re-evaluation.',
+  })
 })
 
 async function accountIdentifierExists(field, value) {
@@ -556,6 +789,7 @@ function getReportAssignment(course, assignmentId) {
     assignmentName: assignment.title || 'Assignment unavailable',
     instructions: assignment.description || assignment.content || '',
     maximumMarks,
+    rubric: assignment.rubric || [],
   }
 }
 
@@ -574,9 +808,11 @@ function getReportAssignments(course) {
   })
 }
 
-function getReportSubmission(submission, course) {
+function getReportSubmission(submission, course, attemptHistory = []) {
   const assignment = getReportAssignment(course, submission.assignmentId)
   if (!assignment) return null
+  const academicResult = getAssignmentAcademicResult(submission, assignment.maximumMarks)
+  const history = attemptHistory.length ? attemptHistory : [submission]
   return {
     id: String(submission._id),
     assignmentId: String(submission.assignmentId),
@@ -587,8 +823,30 @@ function getReportSubmission(submission, course) {
     contentType: submission.contentType,
     fileSize: submission.fileSize,
     fileUrl: `/admin/reports/progress/submissions/${submission._id}/file`,
-    maximumMarks: assignment.maximumMarks,
+    maximumMarks: submission.aiEvaluation?.maximumMarks ?? assignment.maximumMarks,
     marksObtained: Number.isFinite(submission.marksObtained) ? submission.marksObtained : null,
+    ...(academicResult || {}),
+    gradingStatus: submission.gradingStatus || null,
+    attemptNumber: submission.attemptNumber,
+    attemptState: getAssignmentAttemptState(history, assignment.maximumMarks),
+    attemptHistory: history.map((attempt) => ({
+      id: String(attempt._id),
+      attemptNumber: attempt.attemptNumber,
+      submittedAt: attempt.submittedAt || null,
+      gradingStatus: attempt.gradingStatus || null,
+      academicStatus: getAssignmentAcademicResult(attempt, assignment.maximumMarks)?.academicStatus
+        || attempt.academicStatus
+        || null,
+      aiEvaluation: attempt.aiEvaluation || null,
+      humanEvaluation: attempt.humanEvaluation || null,
+      finalMarks: Number.isFinite(attempt.finalMarks) ? attempt.finalMarks : null,
+      marksObtained: Number.isFinite(attempt.marksObtained) ? attempt.marksObtained : null,
+    })),
+    aiEvaluation: submission.aiEvaluation || null,
+    humanReviewRequest: submission.humanReviewRequest || null,
+    humanEvaluation: submission.humanEvaluation || null,
+    finalMarks: Number.isFinite(submission.finalMarks) ? submission.finalMarks : null,
+    finalFeedback: submission.finalFeedback || '',
     evaluationStatus: submission.evaluationStatus || (Number.isFinite(submission.marksObtained) ? 'evaluated' : 'pending'),
     correctness: submission.correctness || null,
     feedback: submission.feedback || '',
@@ -999,7 +1257,7 @@ router.get('/courses', ...requireAdmin, async (req, res, next) => {
         .select(`
           title description detailedDescription category difficulty thumbnailUrl thumbnailPublicId
           generateCertificate
-          learningObjectives prerequisites estimatedDurationMinutes
+          learningObjectives prerequisites tags skills practicalBenefits estimatedDurationMinutes
           modules._id modules.title modules.description modules.order
           modules.lessons._id modules.lessons.title modules.lessons.description modules.lessons.content
           modules.lessons.videoUrl modules.lessons.videoPublicId modules.lessons.videoFormat
@@ -1800,13 +2058,18 @@ router.put('/courses/:courseId', ...requireAdmin, async (req, res, next) => {
   try {
     const { courseId } = req.params
     if (!mongoose.isValidObjectId(courseId)) return res.status(400).json({ message: 'Select a valid course.' })
-    const existing = await Course.findById(courseId).select('assignments quizzes generateCertificate').lean()
+    const existing = await Course.findById(courseId)
+      .select('assignments quizzes generateCertificate tags skills practicalBenefits')
+      .lean()
     if (!existing) return res.status(404).json({ message: 'The course was not found.' })
     const result = normalizeCourseDetails({
       ...req.body,
       assignments: req.body?.assignments ?? existing.assignments ?? [],
       quizzes: req.body?.quizzes ?? existing.quizzes ?? [],
       generateCertificate: req.body?.generateCertificate ?? existing.generateCertificate ?? true,
+      tags: req.body?.tags ?? existing.tags ?? [],
+      skills: req.body?.skills ?? existing.skills ?? [],
+      practicalBenefits: req.body?.practicalBenefits ?? existing.practicalBenefits ?? [],
     })
     if (result.error) return res.status(400).json({ message: result.error })
     if (result.value.status === 'published' && !hasPublishableContent(result.value)) {
@@ -4071,6 +4334,10 @@ router.get('/students/:studentId/details', ...requireAdmin, async (req, res, nex
             'assignments._id',
             'assignments.title',
             'assignments.requiredForCertificate',
+            'assignments.points',
+            'modules.contentItems.points',
+            'modules.contentItems.assignment._id',
+            'modules.contentItems.assignment.points',
           ].join(' '))
           .lean(),
         QuizAttempt.find({
@@ -4080,7 +4347,7 @@ router.get('/students/:studentId/details', ...requireAdmin, async (req, res, nex
         AssignmentSubmission.find({
           userId: student._id,
           enrollmentId: { $in: enrollmentIds },
-        }).select('enrollmentId assignmentId reviewStatus submittedAt').lean(),
+        }).select('enrollmentId assignmentId reviewStatus submittedAt gradingStatus gradingError academicStatus scorePercentage marksObtained finalMarks aiEvaluation humanEvaluation').lean(),
       ])
       : [[], [], []]
     const coursesById = new Map(courses.map((course) => [String(course._id), course]))
@@ -4473,6 +4740,10 @@ router.get('/reports/progress/summary', ...requireAdmin, async (req, res, next) 
             'assignments._id',
             'assignments.title',
             'assignments.requiredForCertificate',
+            'assignments.points',
+            'modules.contentItems.points',
+            'modules.contentItems.assignment._id',
+            'modules.contentItems.assignment.points',
           ].join(' '))
           .lean()
         : Promise.resolve([]),
@@ -4485,7 +4756,7 @@ router.get('/reports/progress/summary', ...requireAdmin, async (req, res, next) 
       currentEnrollments.length
         ? AssignmentSubmission.find({
           enrollmentId: { $in: currentEnrollments.map(({ _id }) => _id) },
-        }).select('enrollmentId courseId assignmentId reviewStatus submittedAt').lean()
+        }).select('enrollmentId courseId assignmentId reviewStatus submittedAt gradingStatus gradingError academicStatus scorePercentage marksObtained finalMarks aiEvaluation humanEvaluation').lean()
         : Promise.resolve([]),
     ])
     const coursesById = new Map(courses.map((course) => [String(course._id), course]))
@@ -4641,79 +4912,13 @@ router.get('/reports/progress/submissions/:submissionId/file', ...requireAdmin, 
   }
 })
 
-router.put('/reports/progress/submissions/:submissionId/evaluation', ...requireAdmin, async (req, res, next) => {
-  try {
-    const { submissionId } = req.params
-    if (!mongoose.isValidObjectId(submissionId)) {
-      return res.status(400).json({ message: 'Select a valid submission.' })
-    }
-    const { marksObtained, feedback = '', correctness = 'not_applicable', evaluationStatus } = req.body || {}
-    if (
-      typeof marksObtained !== 'number'
-      || !Number.isFinite(marksObtained)
-      || marksObtained < 0
-      || typeof feedback !== 'string'
-      || feedback.length > 5000
-      || !['correct', 'partially_correct', 'incorrect', 'not_applicable'].includes(correctness)
-      || (evaluationStatus !== undefined && !['evaluated', 're_evaluation_required'].includes(evaluationStatus))
-    ) {
-      return res.status(400).json({ message: 'Enter valid evaluation marks, feedback, correctness, and status.' })
-    }
-    const submission = await AssignmentSubmission.findOne({ _id: submissionId })
-      .select('userId collegeId enrollmentId courseId assignmentId')
-      .lean()
-    if (!submission) return res.status(404).json({ message: 'The submission was not found.' })
-    const enrollmentFilter = {
-      _id: submission.enrollmentId,
-      userId: submission.userId,
-      courseId: submission.courseId,
-      status: { $ne: 'cancelled' },
-      ...(submission.collegeId
-        ? { collegeId: submission.collegeId }
-        : { $or: [{ collegeId: { $exists: false } }, { collegeId: null }] }),
-    }
-    const enrollment = await Enrollment.findOne(enrollmentFilter).select('_id').lean()
-    if (!enrollment) return res.status(404).json({ message: 'The submission was not found.' })
-    const course = await Course.findById(submission.courseId)
-      .select('assignments._id assignments.title assignments.description assignments.points modules.contentItems._id modules.contentItems.type modules.contentItems.title modules.contentItems.description modules.contentItems.content modules.contentItems.points')
-      .lean()
-    const assignment = getReportAssignment(course, submission.assignmentId)
-    if (!assignment) return res.status(404).json({ message: 'The assignment was not found in this course.' })
-    if (assignment.maximumMarks === null) {
-      return res.status(409).json({ message: 'Maximum marks are unavailable for this assignment.' })
-    }
-    if (marksObtained > assignment.maximumMarks) {
-      return res.status(400).json({ message: 'Marks cannot exceed the assignment maximum.' })
-    }
-    const evaluatedAt = new Date()
-    const evaluation = {
-      marksObtained,
-      feedback: feedback.trim(),
-      correctness,
-      evaluationStatus: evaluationStatus || 'evaluated',
-      evaluatedAt,
-      evaluatorId: new mongoose.Types.ObjectId(req.auth.id),
-    }
-    const updatedSubmission = await AssignmentSubmission.findOneAndUpdate(
-      { _id: submission._id },
-      {
-        $set: {
-          marksObtained,
-          feedback: evaluation.feedback,
-          correctness,
-          evaluationStatus: evaluation.evaluationStatus,
-          evaluatedAt,
-          evaluatorId: evaluation.evaluatorId,
-        },
-        $push: { evaluationHistory: evaluation },
-      },
-      { new: true, runValidators: true },
-    ).select('-fileData').lean()
-    if (!updatedSubmission) return res.status(404).json({ message: 'The submission was not found.' })
-    return res.json({ submission: getReportSubmission(updatedSubmission, course) })
-  } catch (error) {
-    return next(error)
+router.put('/reports/progress/submissions/:submissionId/evaluation', ...requireAdmin, (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.submissionId)) {
+    return res.status(400).json({ message: 'Select a valid submission.' })
   }
+  return res.status(410).json({
+    message: 'Routine assignment evaluation is disabled. Human review is available only after a student requests re-evaluation.',
+  })
 })
 
 router.get('/reports/progress/:studentType/:studentId', ...requireAdmin, async (req, res, next) => {
@@ -4817,7 +5022,7 @@ router.get('/reports/progress/:studentType/:studentId', ...requireAdmin, async (
             ? { collegeId: student.collegeId }
             : { $or: [{ collegeId: { $exists: false } }, { collegeId: null }] }),
         })
-          .select('enrollmentId userId collegeId courseId assignmentId fileName contentType fileSize submittedAt reviewStatus marksObtained evaluationStatus correctness feedback evaluatedAt evaluatorId evaluationHistory')
+          .select('enrollmentId userId collegeId courseId assignmentId fileName contentType fileSize submittedAt attemptNumber lockoutStartedAt lockoutUntil reviewStatus marksObtained evaluationStatus correctness feedback evaluatedAt evaluatorId evaluationHistory gradingStatus gradingError aiEvaluation humanReviewRequest humanEvaluation finalMarks finalFeedback scorePercentage academicStatus')
           .sort({ submittedAt: -1 })
           .lean()
         : Promise.resolve([]),
@@ -4934,7 +5139,14 @@ router.get('/reports/progress/:studentType/:studentId', ...requireAdmin, async (
         }))
       const courseSubmissions = relatedSubmissions
         .filter((submission) => String(submission.enrollmentId) === String(enrollment._id))
-        .map((submission) => getReportSubmission(submission, course))
+        .map((submission) => getReportSubmission(
+          submission,
+          course,
+          relatedSubmissions.filter((attempt) => (
+            String(attempt.enrollmentId) === String(submission.enrollmentId)
+            && String(attempt.assignmentId) === String(submission.assignmentId)
+          )),
+        ))
         .filter(Boolean)
       return {
         enrollmentId: String(enrollment._id),

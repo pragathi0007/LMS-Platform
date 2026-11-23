@@ -694,11 +694,16 @@
   font-weight: 700;
 }
 
-.admin-progress-status--completed,
-.admin-progress-status--evaluated {
+.admin-progress-status--completed {
   border-color: rgba(52, 121, 110, 0.28);
   background: rgba(52, 121, 110, 0.1);
   color: var(--admin-olive-deep);
+}
+
+.admin-progress-status--evaluated {
+  border-color: rgba(103, 78, 131, 0.24);
+  background: rgba(103, 78, 131, 0.08);
+  color: #654b82;
 }
 
 .admin-progress-status--re_evaluation_required {
@@ -791,12 +796,114 @@
 }
 
 .admin-progress-submission__answer,
-.admin-progress-submission__result {
+.admin-progress-submission__result,
+.admin-progress-attempt-state,
+.admin-progress-human-review-request {
   display: grid;
   gap: 6px;
   color: var(--admin-ink);
   font-size: 12px;
 }
+
+.admin-progress-attempt-state,
+.admin-progress-human-review-request {
+  padding: 10px 12px;
+  border: 1px solid var(--admin-line);
+  border-radius: 9px;
+  background: rgba(93, 100, 92, 0.035);
+}
+
+.admin-progress-attempt-state > span,
+.admin-progress-human-review-request > p,
+.admin-progress-human-review-request li {
+  color: var(--admin-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.admin-progress-human-review-request p {
+  margin: 0;
+}
+
+.admin-progress-human-review-request ul {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 20px;
+}
+
+.admin-progress-attempt-history,
+.admin-progress-evaluation-history {
+  padding-top: 9px;
+  border-top: 1px solid var(--admin-line);
+}
+
+.admin-progress-attempt-history summary {
+  color: var(--admin-olive-deep);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.admin-progress-attempt-history > ol {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding-left: 22px;
+}
+
+.admin-progress-attempt-history > ol > li {
+  display: grid;
+  gap: 6px;
+  color: var(--admin-muted);
+  font-size: 12px;
+}
+
+.admin-progress-attempt-history li > ul {
+  display: grid;
+  gap: 6px;
+  margin: 2px 0;
+  padding-left: 20px;
+}
+
+.admin-progress-attempt-history li > ul li {
+  display: grid;
+  gap: 3px;
+}
+
+.admin-progress-attempt-history p {
+  margin: 0;
+  color: var(--admin-muted);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.admin-progress-attempt-history li > strong {
+  color: var(--admin-ink);
+}
+
+.admin-progress-academic-result {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+}
+
+.admin-progress-academic-result > span {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.admin-progress-academic-result.is-passed { color: #147247; }
+.admin-progress-academic-result.is-passed > span { background: #188452; }
+.admin-progress-academic-result.is-failed { color: #b4232a; }
+.admin-progress-academic-result.is-failed > span { background: #c62828; }
 
 .admin-progress-submission__file {
   align-items: center;
@@ -1067,9 +1174,14 @@
   color: #c3d8c6;
 }
 
-.admin-app[data-theme="dark"] .admin-progress-status--completed,
-.admin-app[data-theme="dark"] .admin-progress-status--evaluated {
+.admin-app[data-theme="dark"] .admin-progress-status--completed {
   color: #c3d8c6;
+}
+
+.admin-app[data-theme="dark"] .admin-progress-status--evaluated {
+  border-color: #655579;
+  background: #332b40;
+  color: #d3b9ec;
 }
 
 .admin-app[data-theme="dark"] .admin-progress-status--re_evaluation_required {

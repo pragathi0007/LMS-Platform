@@ -236,6 +236,38 @@ test('activity progress keeps a submitted assignment incomplete until its latest
   assert.equal(approvedProgress.isComplete, true)
 })
 
+test('assignment course completion requires at least 75 percent, including human-reviewed marks', () => {
+  const course = {
+    assignments: [
+      { _id: 'failed-assignment', points: 100 },
+      { _id: 'passed-assignment', points: 100 },
+    ],
+  }
+  const progress = calculateCourseActivityProgress(course, {}, [], [
+    {
+      assignmentId: 'failed-assignment',
+      reviewStatus: 'approved',
+      gradingStatus: 'AI Graded',
+      marksObtained: 74,
+      aiEvaluation: { totalMarks: 74, maximumMarks: 100 },
+      submittedAt: new Date('2026-01-01T00:00:00Z'),
+    },
+    {
+      assignmentId: 'passed-assignment',
+      reviewStatus: 'approved',
+      gradingStatus: 'Final Result',
+      marksObtained: 74,
+      finalMarks: 75,
+      aiEvaluation: { totalMarks: 74, maximumMarks: 100 },
+      humanEvaluation: { totalMarks: 75, maximumMarks: 100 },
+      submittedAt: new Date('2026-01-01T00:00:00Z'),
+    },
+  ])
+
+  assert.equal(progress.assignments.completed, 1)
+  assert.equal(progress.isComplete, false)
+})
+
 test('activity progress for a course without videos, quizzes, or assignments is zero', () => {
   const progress = calculateCourseActivityProgress(
     { modules: [{ contentItems: [{ type: 'note', title: 'Notes' }] }] },

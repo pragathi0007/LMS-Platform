@@ -39,7 +39,7 @@ nodemailer.createTransport = (options) => {
 
 const [
   { default: adminRouter },
-  { default: learningRouter },
+  { default: learningRouter, processAssignmentGradingJob },
   { default: authRouter },
   { default: settingsRouter },
   { default: notificationsRouter },
@@ -1440,6 +1440,9 @@ test('models target the requested collections', () => {
   assert.ok(College.schema.indexes().some(([keys, options]) => keys.code === 1 && options.unique))
   assert.equal(Course.schema.path('assignments').instance, 'Array')
   assert.equal(Course.schema.path('quizzes').instance, 'Array')
+  assert.equal(Course.schema.path('tags').instance, 'Array')
+  assert.equal(Course.schema.path('skills').instance, 'Array')
+  assert.equal(Course.schema.path('practicalBenefits').instance, 'Array')
   assert.equal(Course.schema.path('quizzes').schema.paths.questions.schema.path('correctOptionIndex').options.select, false)
   assert.equal(Course.schema.path('modules').schema.path('quiz').schema.path('questions').schema.path('correctOptionIndices').options.select, false)
   assert.equal(Certificate.collection.name, 'certificates')
@@ -4576,6 +4579,7 @@ test('student course listing stays on the published student API and omits quiz a
       description: 'Learn Python from the published course.',
       category: 'Programming',
       thumbnailUrl: 'https://res.cloudinary.com/test/image/upload/python.jpg',
+      status: 'published',
       quizzes: [{
         title: 'Quiz',
         questions: [{
@@ -4635,7 +4639,7 @@ test('student course listing stays on the published student API and omits quiz a
     })
     assert.equal(response.status, 200)
     assert.deepEqual(filter, { status: 'published' })
-    assert.equal(projection, 'title description detailedDescription category difficulty thumbnailUrl learningObjectives prerequisites estimatedDurationMinutes modules assignments quizzes status createdAt')
+    assert.equal(projection, 'title description detailedDescription category difficulty thumbnailUrl learningObjectives prerequisites tags skills practicalBenefits estimatedDurationMinutes modules assignments quizzes status createdAt')
     assert.equal(limited, false)
     const result = await response.json()
     assert.equal(result.courses[0].title, 'Published course')
@@ -4731,6 +4735,9 @@ test('student can discover a published course, enroll, and see it in My Courses'
         thumbnailUrl: 'https://res.cloudinary.com/test/image/upload/python.jpg',
         learningObjectives: ['Write Python programs'],
         prerequisites: ['None'],
+        tags: ['programming', 'python'],
+        skills: ['Python programming'],
+        practicalBenefits: ['Build a small Python project.'],
         estimatedDurationMinutes: 5,
         status: 'published',
         modules: [{ title: 'Python basics', lessons: [{ title: 'Introduction', content: 'Start here.' }] }],
@@ -4749,6 +4756,9 @@ test('student can discover a published course, enroll, and see it in My Courses'
     assert.equal(availableResult.courses[0].thumbnailUrl, publishedCourse.thumbnailUrl)
     assert.deepEqual(availableResult.courses[0].learningObjectives, ['Write Python programs'])
     assert.deepEqual(availableResult.courses[0].prerequisites, ['None'])
+    assert.deepEqual(availableResult.courses[0].tags, ['programming', 'python'])
+    assert.deepEqual(availableResult.courses[0].skills, ['Python programming'])
+    assert.deepEqual(availableResult.courses[0].practicalBenefits, ['Build a small Python project.'])
 
     const enrollmentResponse = await request('/enrollments', {
       role: 'student',
@@ -4768,6 +4778,236 @@ test('student can discover a published course, enroll, and see it in My Courses'
     assert.equal(myCoursesResult.enrollments[0].status, 'active')
   } finally {
     for (const restore of restores.reverse()) restore()
+  }
+})
+
+test('student course recommendations use scoped enrollment progress and only published courses', async () => {
+  const studentId = '68a000000000000000000081'
+  const lessonId = '68a000000000000000000082'
+  const completedCourseId = '68a000000000000000000083'
+  let enrollmentFilter
+  let courseFilter
+  let enrollmentStatusUpdate
+  const completedCourse = {
+    _id: completedCourseId,
+    title: 'Python Programming',
+    description: 'Learn programming with Python.',
+    category: 'Programming',
+    difficulty: 'beginner',
+    learningObjectives: ['Write Python programs'],
+    prerequisites: [],
+    tags: [],
+    skills: [],
+    practicalBenefits: [],
+    estimatedDurationMinutes: 60,
+    status: 'published',
+    modules: [{
+      contentItems: [{
+        _id: lessonId,
+        type: 'video-lesson',
+        requiredForCertificate: true,
+      }],
+    }],
+    assignments: [],
+    quizzes: [],
+  }
+  const generativeAiCourse = {
+    _id: '68a000000000000000000084',
+    title: 'Generative AI',
+    description: 'Build applications with generative AI.',
+    category: 'Artificial Intelligence',
+    difficulty: 'intermediate',
+    thumbnailUrl: 'https://example.invalid/generative-ai.png',
+    skills: ['Work with AI models'],
+    learningObjectives: ['Build AI-powered applications'],
+    practicalBenefits: ['Create an AI-powered project.'],
+    estimatedDurationMinutes: 120,
+    status: 'published',
+  }
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(Enrollment, 'find', (filter) => {
+      enrollmentFilter = filter
+      return queryResult([{
+        _id: '68a000000000000000000085',
+        userId: studentId,
+        courseId: completedCourse,
+        status: 'active',
+        completedLessonIds: [lessonId],
+      }])
+    }),
+    stub(Enrollment, 'updateOne', async (filter, update) => {
+      enrollmentStatusUpdate = { filter, update }
+      return { matchedCount: 1 }
+    }),
+    stub(Course, 'find', (filter) => {
+      courseFilter = filter
+      return queryResult([completedCourse, generativeAiCourse])
+    }),
+  ]
+
+  try {
+    const response = await request('/courses/recommendations', {
+      role: 'student',
+      subject: studentId,
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(enrollmentFilter, {
+      userId: studentId,
+      collegeId: { $exists: false },
+      status: { $ne: 'cancelled' },
+    })
+    assert.deepEqual(courseFilter, { status: 'published' })
+    assert.equal(enrollmentStatusUpdate.update.$set.status, 'completed')
+    const result = await response.json()
+    assert.equal(result.recommendations.length, 1)
+    assert.equal(result.completedCourseCount, 1)
+    assert.equal(result.availableCourseCount, 2)
+    assert.equal(result.allAvailableCoursesCompleted, false)
+    assert.equal(result.recommendations[0].title, 'Generative AI')
+    assert.equal(result.recommendations[0].thumbnailUrl, generativeAiCourse.thumbnailUrl)
+    assert.deepEqual(result.recommendations[0].basedOnCourses.map(({ title }) => title), ['Python Programming'])
+    assert.match(result.recommendations[0].why, /Python Programming/)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('college student recommendations use only progress from that college account', async () => {
+  const studentId = '68a000000000000000000091'
+  const collegeId = '68a000000000000000000092'
+  const lessonId = '68a000000000000000000093'
+  let enrollmentFilter
+  const pythonCourse = {
+    _id: '68a000000000000000000094',
+    title: 'Python Programming',
+    category: 'Programming',
+    status: 'published',
+    modules: [{
+      contentItems: [{
+        _id: lessonId,
+        type: 'video-lesson',
+        requiredForCertificate: true,
+      }],
+    }],
+    assignments: [],
+    quizzes: [],
+  }
+  const generativeAiCourse = {
+    _id: '68a000000000000000000095',
+    title: 'Generative AI',
+    category: 'Artificial Intelligence',
+    difficulty: 'beginner',
+    status: 'published',
+  }
+  const restores = [
+    stub(CollegeStudent, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'college',
+      collegeId,
+      status: 'active',
+      isActive: true,
+    })),
+    stub(Enrollment, 'find', (filter) => {
+      enrollmentFilter = filter
+      return queryResult([{
+        _id: '68a000000000000000000096',
+        userId: studentId,
+        collegeId,
+        courseId: pythonCourse,
+        status: 'active',
+        completedLessonIds: [lessonId],
+      }])
+    }),
+    stub(Enrollment, 'updateOne', async () => ({ matchedCount: 1 })),
+    stub(Course, 'find', () => queryResult([pythonCourse, generativeAiCourse])),
+  ]
+
+  try {
+    const response = await request('/courses/recommendations', {
+      role: 'student',
+      subject: studentId,
+      accountCollection: 'clg_students',
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(enrollmentFilter, {
+      userId: studentId,
+      collegeId,
+      status: { $ne: 'cancelled' },
+    })
+    const result = await response.json()
+    assert.deepEqual(result.recommendations.map(({ title }) => title), ['Generative AI'])
+    assert.equal(result.completedCourseCount, 1)
+    assert.equal(result.availableCourseCount, 2)
+    assert.equal(result.allAvailableCoursesCompleted, false)
+    assert.deepEqual(
+      result.recommendations[0].basedOnCourses.map(({ title }) => title),
+      ['Python Programming'],
+    )
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('recommendation response identifies when every available course is completed', async () => {
+  const studentId = '68a000000000000000000097'
+  const lessonId = '68a000000000000000000098'
+  const completedCourse = {
+    _id: '68a000000000000000000099',
+    title: 'Python Programming',
+    category: 'Programming',
+    status: 'published',
+    modules: [{
+      contentItems: [{
+        _id: lessonId,
+        type: 'video-lesson',
+        requiredForCertificate: true,
+      }],
+    }],
+    assignments: [],
+    quizzes: [],
+  }
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(Enrollment, 'find', () => queryResult([{
+      _id: '68a000000000000000000100',
+      userId: studentId,
+      courseId: completedCourse,
+      status: 'active',
+      completedLessonIds: [lessonId],
+    }])),
+    stub(Enrollment, 'updateOne', async () => ({ matchedCount: 1 })),
+    stub(Course, 'find', () => queryResult([completedCourse])),
+  ]
+
+  try {
+    const response = await request('/courses/recommendations', {
+      role: 'student',
+      subject: studentId,
+    })
+    assert.equal(response.status, 200)
+    const result = await response.json()
+    assert.deepEqual(result.recommendations, [])
+    assert.equal(result.completedCourseCount, 1)
+    assert.equal(result.availableCourseCount, 1)
+    assert.equal(result.allAvailableCoursesCompleted, true)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
   }
 })
 
@@ -5994,13 +6234,13 @@ test('student learning content returns the enrolled course with every published 
     assert.equal(result.enrollment._id, enrollmentId)
     assert.deepEqual(result.enrollment.lessonPlaybackPositions, { '68a000000000000000000054': 42 })
     assert.deepEqual(result.enrollment.courseProgress, {
-      completedActivities: 0,
+      completedActivities: 1,
       totalActivities: 5,
-      percentage: 0,
+      percentage: 20,
       isComplete: false,
       videos: { completed: 0, total: 3 },
       quizzes: { completed: 0, total: 1 },
-      assignments: { completed: 0, total: 1 },
+      assignments: { completed: 1, total: 1 },
     })
     assert.deepEqual(result.enrollment.courseId.modules[0].contentItems.map((item) => item.type), [
       'video-lesson',
@@ -6900,15 +7140,331 @@ test('student quiz locks after three failures and resets the cycle after 24 hour
   }
 })
 
-test('student assignment upload is stored only for an assignment in the enrolled course', async () => {
+test('student can resubmit after an AI-graded failure without replacing prior attempt history', async () => {
   const studentId = '68a000000000000000000031'
   const courseId = '68a000000000000000000071'
   const enrollmentId = '68a000000000000000000072'
   const assignmentId = '68a000000000000000000073'
-  let savedSubmission
-  let savedNotification
+  const savedNotifications = []
+  const geminiSubmissionContents = []
+  const submissionId = '68a000000000000000000074'
+  const previousSubmission = {
+    _id: '68a000000000000000000070',
+    userId: studentId,
+    enrollmentId,
+    courseId,
+    assignmentId,
+    fileName: 'first-attempt.pdf',
+    contentType: 'application/pdf',
+    fileSize: Buffer.byteLength('%PDF-1.7\nfirst attempt work'),
+    fileData: Buffer.from('%PDF-1.7\nfirst attempt work'),
+    submittedAt: new Date(Date.now() - 60 * 60 * 1000),
+    evaluatedAt: new Date(Date.now() - 55 * 60 * 1000),
+    reviewStatus: 'approved',
+    gradingStatus: 'AI Graded',
+    attemptNumber: 1,
+    activeSubmissionKey: `${enrollmentId}:${assignmentId}`,
+    marksObtained: 6,
+    academicStatus: 'Failed',
+    aiEvaluation: {
+      totalMarks: 6,
+      maximumMarks: 10,
+      criteria: [{ name: 'Assignment-specific quality', marks: 6, maximumMarks: 10, feedback: 'Incomplete.' }],
+      strengths: [],
+      improvements: ['Complete the analysis.'],
+      overallFeedback: 'The answer needs more detail.',
+      evaluatedAt: new Date(Date.now() - 55 * 60 * 1000),
+    },
+  }
+  const allSubmissions = [previousSubmission]
+  const maximumMarks = 10
+  const aiResult = {
+    readable: true,
+    totalMarks: 8,
+    maximumMarks,
+    criteria: [{ name: 'Assignment-specific quality', marks: 8, maximumMarks, feedback: 'The answer meets most requirements.' }],
+    strengths: ['The response is focused.'],
+    improvements: ['Add more detail.'],
+    overallFeedback: 'Good progress on the assignment.',
+  }
+  const savedSubmission = {
+    _id: submissionId,
+    userId: studentId,
+    enrollmentId,
+    courseId,
+    assignmentId,
+    fileName: 'report.pdf',
+    contentType: 'application/pdf',
+    fileSize: Buffer.byteLength('%PDF-1.7\nstudent work'),
+    fileData: Buffer.from('%PDF-1.7\nstudent work'),
+    submittedAt: new Date('2026-11-11T00:00:00.000Z'),
+    reviewStatus: 'pending',
+    gradingStatus: 'Submitted',
+  }
+  const originalFetch = globalThis.fetch
   const restores = [
-    stub(Student, 'findById', async () => ({
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      fullName: 'Safe Test Student',
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(Enrollment, 'findOne', () => ({
+      sort() { return this },
+      lean: async () => ({
+        _id: enrollmentId,
+        userId: studentId,
+        courseId,
+        status: 'active',
+        createdAt: new Date(Date.now() - 24 * 60 * 60 * 1000),
+      }),
+    })),
+    stub(Course, 'findById', () => ({
+      select() { return this },
+      lean: async () => ({
+        _id: courseId,
+        title: 'Test course',
+        generateCertificate: false,
+        assignments: [{ _id: assignmentId, title: 'Submit report', description: 'Explain your result.', points: maximumMarks }],
+        modules: [],
+      }),
+    })),
+    stub(AssignmentSubmission, 'findOne', () => queryResult(null)),
+    stub(AssignmentSubmission, 'find', () => queryResult(allSubmissions)),
+    stub(AssignmentSubmission, 'updateMany', async (filter, update) => {
+      let modifiedCount = 0
+      allSubmissions.forEach((entry) => {
+        if (
+          String(entry.enrollmentId) === String(filter.enrollmentId)
+          && String(entry.assignmentId) === String(filter.assignmentId)
+          && entry.activeSubmissionKey === filter.activeSubmissionKey
+          && (
+            !['Submitted', 'AI Grading', 'Re-evaluation Requested', 'Human Review'].includes(entry.gradingStatus)
+            || (entry.gradingStatus === 'Submitted' && entry.gradingError)
+          )
+        ) {
+          delete entry.activeSubmissionKey
+          modifiedCount += 1
+        }
+      })
+      assert.deepEqual(update, { $unset: { activeSubmissionKey: '' } })
+      return { matchedCount: modifiedCount, modifiedCount }
+    }),
+    stub(AssignmentSubmission, 'updateOne', async (_filter, update) => {
+      Object.assign(savedSubmission, update.$set)
+      return { matchedCount: 1, modifiedCount: 1 }
+    }),
+    stub(AssignmentSubmission, 'create', async (document) => {
+      Object.assign(savedSubmission, document, {
+        submittedAt: new Date(),
+        reviewStatus: 'pending',
+      })
+      allSubmissions.push(savedSubmission)
+      return savedSubmission
+    }),
+    stub(AssignmentSubmission, 'findOneAndUpdate', (_filter, update) => {
+      Object.assign(savedSubmission, update.$set)
+      Object.keys(update.$unset || {}).forEach((key) => delete savedSubmission[key])
+      return queryResult(savedSubmission)
+    }),
+    stub(QuizAttempt, 'find', () => queryResult([])),
+    stub(Enrollment, 'updateOne', async () => ({ matchedCount: 1 })),
+    stub(Enrollment, 'findById', () => ({
+      populate() { return this },
+      lean: async () => ({
+        _id: enrollmentId,
+        userId: studentId,
+        courseId: { _id: courseId, title: 'Test course', generateCertificate: false },
+        status: 'active',
+      }),
+    })),
+    stub(Notification, 'findOneAndUpdate', (filter, update) => {
+      savedNotifications.push({ ...update.$setOnInsert, filter })
+      return queryResult({ _id: '68a000000000000000000075', ...update.$setOnInsert })
+    }),
+    stub(globalThis, 'fetch', async (input, options) => {
+      if (String(input).includes('generativelanguage.googleapis.com')) {
+        const requestBody = JSON.parse(options.body)
+        const inlineSubmission = requestBody.contents[0].parts.find((part) => part.inlineData)
+        geminiSubmissionContents.push(Buffer.from(inlineSubmission.inlineData.data, 'base64'))
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(aiResult) }] } }],
+        }), { status: 200 })
+      }
+      return originalFetch(input, options)
+    }),
+  ]
+  try {
+    const response = await studentAssignmentUpload(
+      `/courses/${courseId}/assignments/${assignmentId}/submissions`,
+      {
+        studentId,
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+        contents: Buffer.from('%PDF-1.7\nsecond attempt work'),
+      },
+    )
+    assert.equal(response.status, 202)
+    const result = await response.json()
+    assert.equal(result.submission.fileName, 'report.pdf')
+    assert.equal(result.submission.gradingStatus, 'Submitted')
+    assert.equal('marksObtained' in result.submission, false)
+    assert.equal(result.submission.attemptNumber, 2)
+    assert.equal(result.submission.attemptState.failedAttempts, 1)
+    assert.equal(result.submission.attemptState.attemptsUsed, 1)
+    assert.equal(result.submission.attemptState.hasPendingGrading, true)
+    assert.equal(result.submission.attemptState.remainingAttempts, 2)
+    assert.equal(savedSubmission.userId, studentId)
+    assert.equal(savedSubmission.enrollmentId, enrollmentId)
+    assert.equal(savedSubmission.assignmentId, assignmentId)
+    assert.equal(savedSubmission.fileData.toString('ascii'), '%PDF-1.7\nsecond attempt work')
+    assert.equal(previousSubmission.attemptNumber, 1)
+    assert.equal(previousSubmission.activeSubmissionKey, undefined)
+    assert.equal('fileData' in result.submission, false)
+    assert.ok(savedNotifications.some(({ type }) => type === 'assignment_submitted'))
+    const submissionNotice = savedNotifications.find(({ type }) => type === 'assignment_submitted')
+    assert.equal(String(submissionNotice.recipientId), studentId)
+    assert.match(submissionNotice.eventKey, new RegExp(`assignment-submitted:${studentId}:`))
+    assert.equal(submissionNotice.metadata.assignmentId, assignmentId)
+
+    Object.assign(savedSubmission, {
+      gradingStatus: 'AI Grading',
+      gradingLeaseToken: 'test-lease',
+      gradingTraceId: 'test-trace',
+    })
+    await processAssignmentGradingJob(savedSubmission)
+    assert.equal(savedSubmission.gradingStatus, 'AI Graded')
+    assert.equal(savedSubmission.marksObtained, 8)
+    assert.equal(savedSubmission.aiEvaluation.criteria[0].maximumMarks, 10)
+    assert.equal(geminiSubmissionContents.length, 1)
+    assert.equal(geminiSubmissionContents[0].toString('ascii'), '%PDF-1.7\nsecond attempt work')
+    assert.notDeepEqual(geminiSubmissionContents[0], previousSubmission.fileData)
+    assert.equal(previousSubmission.aiEvaluation.totalMarks, 6)
+    assert.ok(savedNotifications.some(({ type }) => type === 'assignment_ai_graded'))
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('submission endpoint blocks active grading, pending human review, and the 24-hour lockout', async () => {
+  const studentId = '68a000000000000000000091'
+  const courseId = '68a000000000000000000092'
+  const enrollmentId = '68a000000000000000000093'
+  const assignmentId = '68a000000000000000000094'
+  let existingSubmissions = []
+  let createCount = 0
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(Enrollment, 'findOne', () => ({
+      sort() { return this },
+      lean: async () => ({
+        _id: enrollmentId,
+        userId: studentId,
+        courseId,
+        status: 'active',
+        createdAt: new Date(Date.now() - 60 * 60 * 1000),
+      }),
+    })),
+    stub(Course, 'findById', () => ({
+      select() { return this },
+      lean: async () => ({
+        _id: courseId,
+        title: 'Safe Test Course',
+        assignments: [{ _id: assignmentId, title: 'Safe Assignment', points: 10 }],
+        modules: [],
+      }),
+    })),
+    stub(AssignmentSubmission, 'updateMany', async () => ({ matchedCount: 0 })),
+    stub(AssignmentSubmission, 'find', () => queryResult(existingSubmissions)),
+    stub(AssignmentSubmission, 'create', async () => {
+      createCount += 1
+      throw new Error('Blocked submissions must not be stored.')
+    }),
+  ]
+
+  const upload = () => studentAssignmentUpload(
+    `/courses/${courseId}/assignments/${assignmentId}/submissions`,
+    {
+      studentId,
+      fileName: 'safe-report.pdf',
+      mimeType: 'application/pdf',
+      contents: Buffer.from('%PDF-1.7\nsafe test work'),
+    },
+  )
+
+  try {
+    existingSubmissions = [{
+      _id: '68a000000000000000000095',
+      enrollmentId,
+      assignmentId,
+      submittedAt: new Date(),
+      updatedAt: new Date(),
+      attemptNumber: 1,
+      gradingStatus: 'AI Grading',
+      activeSubmissionKey: `${enrollmentId}:${assignmentId}`,
+    }]
+    const gradingResponse = await upload()
+    assert.equal(gradingResponse.status, 409)
+    assert.match((await gradingResponse.json()).message, /currently being graded/)
+
+    existingSubmissions = [{
+      _id: '68a000000000000000000096',
+      enrollmentId,
+      assignmentId,
+      submittedAt: new Date(),
+      evaluatedAt: new Date(),
+      attemptNumber: 1,
+      gradingStatus: 'Re-evaluation Requested',
+      marksObtained: 6,
+      aiEvaluation: { totalMarks: 6, maximumMarks: 10 },
+    }]
+    const reviewResponse = await upload()
+    assert.equal(reviewResponse.status, 409)
+    assert.match((await reviewResponse.json()).message, /human re-evaluation is pending/)
+
+    existingSubmissions = [1, 2, 3].map((attemptNumber) => {
+      const evaluatedAt = new Date(Date.now() - (4 - attemptNumber) * 60 * 1000)
+      return {
+        _id: `68a00000000000000000009${attemptNumber}`,
+        enrollmentId,
+        assignmentId,
+        submittedAt: evaluatedAt,
+        evaluatedAt,
+        attemptNumber,
+        gradingStatus: 'AI Graded',
+        marksObtained: 6,
+        academicStatus: 'Failed',
+        aiEvaluation: { totalMarks: 6, maximumMarks: 10 },
+      }
+    })
+    const lockoutResponse = await upload()
+    assert.equal(lockoutResponse.status, 429)
+    assert.match((await lockoutResponse.json()).message, /24-hour waiting period/)
+    assert.equal(createCount, 0)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('assignment upload returns immediately while server-side grading is pending', async () => {
+  const studentId = '68a000000000000000000076'
+  const courseId = '68a000000000000000000077'
+  const enrollmentId = '68a000000000000000000078'
+  const assignmentId = '68a000000000000000000079'
+  const submissionId = '68a000000000000000000080'
+  const savedSubmission = { _id: submissionId, userId: studentId, enrollmentId, courseId, assignmentId }
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
       _id: studentId,
       role: 'student',
       studentType: 'independent',
@@ -6930,42 +7486,368 @@ test('student assignment upload is stored only for an assignment in the enrolled
       select() { return this },
       lean: async () => ({
         _id: courseId,
-        assignments: [{ _id: assignmentId, title: 'Submit report' }],
+        title: 'Safe Test Course',
+        assignments: [{ _id: assignmentId, title: 'Safe Assignment', points: 10 }],
         modules: [],
       }),
     })),
-    stub(AssignmentSubmission, 'find', () => queryResult([])),
+    stub(AssignmentSubmission, 'findOne', (filter) => queryResult(
+      String(filter?._id) === submissionId ? savedSubmission : null,
+    )),
+    stub(AssignmentSubmission, 'find', (filter) => queryResult(
+      filter?._id?.$ne ? [] : [savedSubmission],
+    )),
     stub(AssignmentSubmission, 'create', async (document) => {
-      savedSubmission = document
-      return { ...document, _id: '68a000000000000000000074', submittedAt: new Date('2026-11-11T00:00:00.000Z') }
+      Object.assign(savedSubmission, document, {
+        submittedAt: new Date(),
+        reviewStatus: 'pending',
+        activeSubmissionKey: `${enrollmentId}:${assignmentId}`,
+        gradingStatus: 'Submitted',
+      })
+      return savedSubmission
     }),
-    stub(Notification, 'findOneAndUpdate', (filter, update) => {
-      savedNotification = { ...update.$setOnInsert, filter }
-      return queryResult({ _id: '68a000000000000000000075', ...update.$setOnInsert })
+    stub(AssignmentSubmission, 'updateMany', async () => ({ matchedCount: 0 })),
+    stub(AssignmentSubmission, 'updateOne', async (_filter, update) => {
+      Object.assign(savedSubmission, update.$set)
+      Object.keys(update.$unset || {}).forEach((key) => delete savedSubmission[key])
+      return { matchedCount: 1, modifiedCount: 1 }
     }),
+    stub(AssignmentSubmission, 'findOneAndUpdate', (_filter, update) => {
+      Object.assign(savedSubmission, update.$set)
+      return queryResult(savedSubmission)
+    }),
+    stub(AssignmentSubmission, 'findById', () => queryResult(savedSubmission)),
+    stub(Notification, 'findOneAndUpdate', (_filter, update) => queryResult({ _id: '68a000000000000000000089', ...update.$setOnInsert })),
   ]
   try {
     const response = await studentAssignmentUpload(
       `/courses/${courseId}/assignments/${assignmentId}/submissions`,
       {
         studentId,
-        fileName: 'report.pdf',
+        fileName: 'safe-report.pdf',
         mimeType: 'application/pdf',
-        contents: Buffer.from('%PDF-1.7\nstudent work'),
+        contents: Buffer.from('%PDF-1.7\nsafe test work'),
       },
     )
-    assert.equal(response.status, 201)
+    assert.equal(response.status, 202)
     const result = await response.json()
-    assert.equal(result.submission.fileName, 'report.pdf')
-    assert.equal(savedSubmission.userId, studentId)
-    assert.equal(savedSubmission.enrollmentId, enrollmentId)
-    assert.equal(savedSubmission.assignmentId, assignmentId)
-    assert.equal(savedSubmission.fileData.toString('ascii', 0, 5), '%PDF-')
-    assert.equal('fileData' in result.submission, false)
-    assert.equal(savedNotification.type, 'assignment_submitted')
-    assert.equal(String(savedNotification.recipientId), studentId)
-    assert.match(savedNotification.eventKey, new RegExp(`assignment-submitted:${studentId}:`))
-    assert.equal(savedNotification.metadata.assignmentId, assignmentId)
+    assert.equal(result.submission.gradingStatus, 'Submitted')
+    assert.equal(result.submission.attemptState.hasPendingGrading, true)
+    assert.equal('marksObtained' in result.submission, false)
+    assert.equal('aiEvaluation' in result.submission, false)
+    assert.equal(savedSubmission.reviewStatus, 'pending')
+    assert.equal(savedSubmission.activeSubmissionKey, `${enrollmentId}:${assignmentId}`)
+    assert.equal(savedSubmission.gradingRetryCount, 0)
+
+    const retryResponse = await request(`/assignment-submissions/${submissionId}/retry-ai-grading`, {
+      role: 'student',
+      subject: studentId,
+      method: 'POST',
+    })
+    assert.equal(retryResponse.status, 404)
+    assert.equal('marksObtained' in savedSubmission, false)
+    assert.equal('aiEvaluation' in savedSubmission, false)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('a student can request one human re-evaluation with structured reasons and comments', async () => {
+  const studentId = '68a000000000000000000181'
+  const submissionId = '68a000000000000000000182'
+  const enrollmentId = '68a000000000000000000183'
+  const assignmentId = '68a000000000000000000184'
+  const reasons = [
+    'The AI misunderstood my answer.',
+    'Other (Please specify).',
+  ]
+  const otherExplanation = 'The submission includes a valid alternate approach.'
+  const comments = 'Please review the appendix.'
+  const submission = {
+    _id: submissionId,
+    userId: studentId,
+    enrollmentId,
+    assignmentId,
+    gradingStatus: 'AI Graded',
+    marksObtained: 60,
+    aiEvaluation: { totalMarks: 60, maximumMarks: 100 },
+    humanReviewRequest: {
+      reason: 'The submitted alternative method is not reflected in the marks.',
+      requestedAt: new Date(),
+      requestedBy: studentId,
+    },
+  }
+  let notification
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(AssignmentSubmission, 'findOneAndUpdate', (filter, update) => {
+      assert.equal(String(filter.userId), studentId)
+      assert.equal(filter.gradingStatus, 'AI Graded')
+      if (submission.gradingStatus !== 'AI Graded') return queryResult(null)
+      Object.assign(submission, update.$set)
+      return queryResult(submission)
+    }),
+    stub(AssignmentSubmission, 'findOne', () => queryResult(submission)),
+    stub(AssignmentSubmission, 'find', () => queryResult([submission])),
+    stub(Notification, 'create', async (entry) => {
+      notification = entry
+      return entry
+    }),
+  ]
+  try {
+    const first = await request(`/assignment-submissions/${submissionId}/human-review-requests`, {
+      role: 'student',
+      subject: studentId,
+      body: { reasons, otherExplanation, comments },
+    })
+    assert.equal(first.status, 201)
+    const firstResult = await first.json()
+    assert.equal(firstResult.submission.gradingStatus, 'Re-evaluation Requested')
+    assert.deepEqual(firstResult.submission.humanReviewRequest.reasons, reasons)
+    assert.equal(firstResult.submission.humanReviewRequest.otherExplanation, otherExplanation)
+    assert.equal(firstResult.submission.humanReviewRequest.comments, comments)
+    assert.equal(submission.activeSubmissionKey, `${enrollmentId}:${assignmentId}`)
+    assert.equal(firstResult.attemptState.hasPendingHumanReview, true)
+    assert.equal(notification.recipientRole, 'main_admin')
+    assert.equal(notification.type, 'assignment_human_review_requested')
+
+    const duplicate = await request(`/assignment-submissions/${submissionId}/human-review-requests`, {
+      role: 'student',
+      subject: studentId,
+      body: { reasons: ['I believe I deserve more marks.'] },
+    })
+
+    assert.equal(duplicate.status, 409)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('human re-evaluation rejects missing reasons and missing Other explanation', async () => {
+  const studentId = '68a000000000000000000183'
+  const submissionId = '68a000000000000000000184'
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+  ]
+  try {
+    const missingReasons = await request(`/assignment-submissions/${submissionId}/human-review-requests`, {
+      role: 'student',
+      subject: studentId,
+      body: { reasons: [] },
+    })
+    assert.equal(missingReasons.status, 400)
+
+    const missingOtherExplanation = await request(`/assignment-submissions/${submissionId}/human-review-requests`, {
+      role: 'student',
+      subject: studentId,
+      body: { reasons: ['Other (Please specify).'] },
+    })
+    assert.equal(missingOtherExplanation.status, 400)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('a student cannot request or retrieve another student’s evaluation', async () => {
+  const studentId = '68a000000000000000000186'
+  const ownerId = '68a000000000000000000187'
+  const submissionId = '68a000000000000000000188'
+  const restores = [
+    stub(Student, 'findById', () => queryResult({
+      _id: studentId,
+      role: 'student',
+      studentType: 'independent',
+      approvalStatus: 'approved',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(AssignmentSubmission, 'findOneAndUpdate', (filter) => {
+      assert.equal(String(filter.userId), studentId)
+      assert.notEqual(String(filter.userId), ownerId)
+      return queryResult(null)
+    }),
+    stub(AssignmentSubmission, 'findOne', (filter) => {
+      assert.equal(String(filter.userId), studentId)
+      return queryResult(null)
+    }),
+  ]
+  try {
+    const response = await request(`/assignment-submissions/${submissionId}/human-review-requests`, {
+      role: 'student',
+      subject: studentId,
+      body: { reasons: ['I believe I deserve more marks.'] },
+    })
+    assert.equal(response.status, 404)
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('human review final results preserve the AI marks when confirmed or revised', async () => {
+  const adminId = '68a000000000000000000191'
+  const confirmedId = '68a000000000000000000192'
+  const revisedId = '68a000000000000000000193'
+  const originalAIEvaluation = {
+    totalMarks: 8,
+    maximumMarks: 10,
+    criteria: [
+      { name: 'Technical accuracy', marks: 5, maximumMarks: 6, feedback: 'Mostly correct.' },
+      { name: 'Application', marks: 3, maximumMarks: 4, feedback: 'Useful example.' },
+    ],
+    strengths: ['Clear structure.'],
+    improvements: ['Show more detail.'],
+    overallFeedback: 'Good overall work.',
+    evaluatedAt: new Date(),
+    model: 'gemini-test',
+  }
+  const submissions = new Map([
+    [confirmedId, {
+      _id: confirmedId,
+      userId: '68a000000000000000000194',
+      attemptNumber: 3,
+      gradingStatus: 'Human Review',
+      lockoutStartedAt: new Date(),
+      lockoutUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      aiEvaluation: structuredClone(originalAIEvaluation),
+    }],
+    [revisedId, { _id: revisedId, userId: '68a000000000000000000195', attemptNumber: 3, gradingStatus: 'Human Review', aiEvaluation: structuredClone(originalAIEvaluation) }],
+  ])
+  const restores = [
+    stub(Admin, 'findById', () => queryResult({
+      _id: adminId,
+      username: 'admin',
+      email: 'admin@example.invalid',
+      role: 'main_admin',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(AssignmentSubmission, 'findOne', (filter) => queryResult(submissions.get(String(filter._id)))),
+    stub(AssignmentSubmission, 'findOneAndUpdate', (filter, update) => {
+      const current = submissions.get(String(filter._id))
+      if (!current || current.gradingStatus !== 'Human Review') return queryResult(null)
+      Object.assign(current, update.$set)
+      Object.keys(update.$unset || {}).forEach((key) => delete current[key])
+      return queryResult(current)
+    }),
+    stub(Enrollment, 'findById', () => queryResult(null)),
+  ]
+  try {
+    const confirmedResponse = await request(`/admin/assignment-human-reviews/${confirmedId}/result`, {
+      role: 'main_admin',
+      subject: adminId,
+      method: 'PUT',
+      body: {
+        marks: 8,
+        feedback: 'The original AI result is confirmed.',
+        criteria: [
+          { name: 'Technical accuracy', marks: 5, feedback: 'Confirmed.' },
+          { name: 'Application', marks: 3, feedback: 'Confirmed.' },
+        ],
+      },
+    })
+    assert.equal(confirmedResponse.status, 200)
+    assert.equal(submissions.get(confirmedId).gradingStatus, 'Final Result')
+    assert.equal(submissions.get(confirmedId).finalMarks, 8)
+    assert.equal(submissions.get(confirmedId).scorePercentage, 80)
+    assert.equal(submissions.get(confirmedId).academicStatus, 'Passed')
+    assert.equal(submissions.get(confirmedId).lockoutUntil, undefined)
+    assert.equal(submissions.get(confirmedId).aiEvaluation.totalMarks, 8)
+    assert.equal(submissions.get(confirmedId).humanEvaluation.evaluatorId.toString(), adminId)
+
+    const revisedResponse = await request(`/admin/assignment-human-reviews/${revisedId}/result`, {
+      role: 'main_admin',
+      subject: adminId,
+      method: 'PUT',
+      body: {
+        marks: 6,
+        feedback: 'The revised result recognizes the core method but adjusts the application score.',
+        criteria: [
+          { name: 'Technical accuracy', marks: 4, feedback: 'A key detail needs correction.' },
+          { name: 'Application', marks: 2, feedback: 'The example does not fully support the conclusion.' },
+        ],
+      },
+    })
+    assert.equal(revisedResponse.status, 200)
+    assert.equal(submissions.get(revisedId).finalMarks, 6)
+    assert.equal(submissions.get(revisedId).scorePercentage, 60)
+    assert.equal(submissions.get(revisedId).academicStatus, 'Failed')
+    assert.equal(submissions.get(revisedId).aiEvaluation.totalMarks, 8)
+    assert.equal(submissions.get(revisedId).humanEvaluation.totalMarks, 6)
+    assert.ok(submissions.get(revisedId).lockoutUntil instanceof Date)
+    assert.equal(
+      submissions.get(revisedId).lockoutUntil.getTime() - submissions.get(revisedId).lockoutStartedAt.getTime(),
+      24 * 60 * 60 * 1000,
+    )
+  } finally {
+    restores.reverse().forEach((restore) => restore())
+  }
+})
+
+test('admin human-review queue exposes only requested submissions with original AI feedback', async () => {
+  const adminId = '68a000000000000000000201'
+  const studentId = '68a000000000000000000202'
+  const courseId = '68a000000000000000000203'
+  const assignmentId = '68a000000000000000000204'
+  const submissionId = '68a000000000000000000205'
+  const restores = [
+    stub(Admin, 'findById', () => queryResult({
+      _id: adminId,
+      role: 'main_admin',
+      status: 'active',
+      isActive: true,
+    })),
+    stub(AssignmentSubmission, 'find', (filter) => {
+      if (filter.gradingStatus) {
+        assert.deepEqual(filter, { gradingStatus: { $in: ['Re-evaluation Requested', 'Human Review'] } })
+      }
+      return queryResult([{
+        _id: submissionId,
+        userId: studentId,
+        courseId,
+        assignmentId,
+        fileName: 'safe-sample.pdf',
+        submittedAt: new Date(),
+        gradingStatus: 'Re-evaluation Requested',
+        aiEvaluation: { totalMarks: 8, maximumMarks: 10, criteria: [], overallFeedback: 'Original feedback.' },
+        humanReviewRequest: { reasons: ['The AI misunderstood my answer.'], comments: 'Please reconsider.' },
+      }])
+    }),
+    stub(Student, 'find', () => queryResult([{ _id: studentId, fullName: 'Safe Test Student', email: 'safe@example.invalid' }])),
+    stub(CollegeStudent, 'find', () => queryResult([])),
+    stub(Course, 'find', () => queryResult([{
+      _id: courseId,
+      title: 'Safe Test Course',
+      assignments: [{ _id: assignmentId, title: 'Safe Test Assignment', points: 10, description: 'Answer safely.' }],
+      modules: [],
+    }])),
+  ]
+  try {
+    const response = await request('/admin/assignment-human-reviews', {
+      role: 'main_admin',
+      subject: adminId,
+    })
+    assert.equal(response.status, 200)
+    const result = await response.json()
+    assert.equal(result.reviews.length, 1)
+    assert.equal(result.reviews[0].studentName, 'Safe Test Student')
+    assert.equal(result.reviews[0].gradingStatus, 'Re-evaluation Requested')
+    assert.deepEqual(result.reviews[0].humanReviewRequest.reasons, ['The AI misunderstood my answer.'])
+    assert.equal(result.reviews[0].aiEvaluation.overallFeedback, 'Original feedback.')
+    assert.equal(result.reviews[0].fileUrl, `/admin/assignment-submissions/${submissionId}/download`)
   } finally {
     restores.reverse().forEach((restore) => restore())
   }
@@ -10675,23 +11557,12 @@ test('Main Admin submission file download checks enrollment relationship and ret
   }
 })
 
-test('Main Admin evaluation validates bounds, requires Main Admin, and appends evaluation history', async () => {
+test('legacy Admin Progress assignment evaluations are disabled and remain admin-protected', async () => {
   const adminId = '68a000000000000000000010'
   const studentId = '68a000000000000000000541'
   const submissionId = '68a000000000000000000542'
-  const enrollmentId = new mongoose.Types.ObjectId('68a000000000000000000543')
-  const courseId = new mongoose.Types.ObjectId('68a000000000000000000544')
-  const assignmentId = new mongoose.Types.ObjectId('68a000000000000000000545')
-  const history = [{
-    marksObtained: 2,
-    feedback: 'First review',
-    correctness: 'partially_correct',
-    evaluationStatus: 'evaluated',
-    evaluatedAt: new Date('2026-10-01T10:00:00.000Z'),
-    evaluatorId: new mongoose.Types.ObjectId('68a000000000000000000546'),
-  }]
-  let savedHistory = [...history]
-  let capturedUpdate
+  let submissionLookupCount = 0
+  let updateCount = 0
   const restores = [
     stub(Admin, 'findById', async () => ({
       _id: adminId, role: 'main_admin', status: 'active', isActive: true,
@@ -10702,62 +11573,27 @@ test('Main Admin evaluation validates bounds, requires Main Admin, and appends e
       studentType: 'independent',
       approvalStatus: 'approved',
       status: 'active',
-      approvalStatus: 'approved',
       isActive: true,
     })),
-    stub(AssignmentSubmission, 'findOne', () => queryResult({
-      _id: submissionId,
-      userId: studentId,
-      enrollmentId,
-      courseId,
-      assignmentId,
-    })),
-    stub(Enrollment, 'findOne', () => queryResult({ _id: enrollmentId })),
-    stub(Course, 'findById', () => queryResult({
-      _id: courseId,
-      assignments: [{ _id: assignmentId, title: 'Written task', description: 'Write clearly.', points: 5 }],
-    })),
-    stub(AssignmentSubmission, 'findOneAndUpdate', (_filter, update) => {
-      capturedUpdate = update
-      savedHistory.push(update.$push.evaluationHistory)
-      return queryResult({
-        _id: submissionId,
-        userId: studentId,
-        enrollmentId,
-        courseId,
-        assignmentId,
-        fileName: 'work.pdf',
-        contentType: 'application/pdf',
-        fileSize: 10,
-        submittedAt: new Date('2026-10-02T10:00:00.000Z'),
-        ...update.$set,
-        evaluationHistory: [...savedHistory],
-      })
+    stub(AssignmentSubmission, 'findOne', () => {
+      submissionLookupCount += 1
+      return queryResult(null)
+    }),
+    stub(AssignmentSubmission, 'findOneAndUpdate', async () => {
+      updateCount += 1
+      return null
     }),
   ]
   try {
-    for (const marksObtained of [-1, 6]) {
-      const invalid = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
-        role: 'main_admin',
-        subject: adminId,
-        method: 'PUT',
-        body: { marksObtained },
-      })
-      assert.equal(invalid.status, 400)
-    }
-    for (const invalidEvaluation of [
-      { marksObtained: 4, correctness: 'unknown' },
-      { marksObtained: 4, evaluationStatus: 'pending' },
-      { marksObtained: 4, feedback: 42 },
-    ]) {
-      const invalid = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
-        role: 'main_admin',
-        subject: adminId,
-        method: 'PUT',
-        body: invalidEvaluation,
-      })
-      assert.equal(invalid.status, 400)
-    }
+    const adminResponse = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
+      role: 'main_admin',
+      subject: adminId,
+      method: 'PUT',
+      body: { marksObtained: 4, feedback: 'Routine manual grade attempt.' },
+    })
+    assert.equal(adminResponse.status, 410)
+    assert.match((await adminResponse.json()).message, /Routine assignment evaluation is disabled/)
+
     const nonAdmin = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
       role: 'student',
       subject: studentId,
@@ -10765,42 +11601,8 @@ test('Main Admin evaluation validates bounds, requires Main Admin, and appends e
       body: { marksObtained: 4 },
     })
     assert.equal(nonAdmin.status, 403)
-    const response = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
-      role: 'main_admin',
-      subject: adminId,
-      method: 'PUT',
-      body: { marksObtained: 4, feedback: '  Clear and complete.  ', correctness: 'correct' },
-    })
-    assert.equal(response.status, 200)
-    const result = await response.json()
-    assert.equal(result.submission.marksObtained, 4)
-    assert.equal(result.submission.maximumMarks, 5)
-    assert.equal(result.submission.feedback, 'Clear and complete.')
-    assert.equal(result.submission.evaluationStatus, 'evaluated')
-    assert.equal(result.submission.evaluationHistory.length, 2)
-    assert.equal(result.submission.evaluationHistory[1].evaluationStatus, 'evaluated')
-    assert.equal(capturedUpdate.$push.evaluationHistory.evaluatorId.toString(), adminId)
-    assert.equal(capturedUpdate.$set.evaluatorId.toString(), adminId)
-    assert.equal(capturedUpdate.$set.evaluationStatus, 'evaluated')
-
-    const reEvaluation = await request(`/admin/reports/progress/submissions/${submissionId}/evaluation`, {
-      role: 'main_admin',
-      subject: adminId,
-      method: 'PUT',
-      body: {
-        marksObtained: 3,
-        feedback: 'Review requested.',
-        correctness: 'partially_correct',
-        evaluationStatus: 're_evaluation_required',
-      },
-    })
-    assert.equal(reEvaluation.status, 200)
-    const updated = await reEvaluation.json()
-    assert.equal(updated.submission.evaluationStatus, 're_evaluation_required')
-    assert.equal(updated.submission.evaluationHistory.length, 3)
-    assert.equal(updated.submission.evaluationHistory[2].evaluationStatus, 're_evaluation_required')
-    assert.equal(capturedUpdate.$set.evaluationStatus, 're_evaluation_required')
-    assert.equal(capturedUpdate.$push.evaluationHistory.evaluationStatus, 're_evaluation_required')
+    assert.equal(submissionLookupCount, 0)
+    assert.equal(updateCount, 0)
   } finally {
     restores.reverse().forEach((restore) => restore())
   }
@@ -11151,12 +11953,13 @@ test('certificate PDF access is limited to the owning student', async () => {
   }
 })
 
-test('assignment submissions support a complete named course history without changing the review queue', async () => {
+test('assignment history remains available while routine submissions are excluded from the legacy review queue', async () => {
   const adminId = '68a000000000000000000131'
   const studentId = '68a000000000000000000132'
   const courseId = '68a000000000000000000133'
   const assignmentId = '68a000000000000000000134'
-  let submissionFilter
+  const enrollmentId = '68a000000000000000000136'
+  const submissionFilters = []
   let limitCalls = 0
   const restores = [
     stub(Admin, 'findById', () => queryResult({
@@ -11168,10 +11971,11 @@ test('assignment submissions support a complete named course history without cha
       isActive: true,
     })),
     stub(AssignmentSubmission, 'find', (filter) => {
-      submissionFilter = filter
+      submissionFilters.push(filter)
       const result = queryResult([{
         _id: '68a000000000000000000135',
         userId: studentId,
+        enrollmentId,
         courseId,
         assignmentId,
         fileName: 'work.pdf',
@@ -11179,6 +11983,8 @@ test('assignment submissions support a complete named course history without cha
         fileSize: 123,
         submittedAt: new Date('2026-11-17T10:00:00Z'),
         reviewStatus: 'approved',
+        gradingStatus: 'AI Graded',
+        aiEvaluation: { totalMarks: 8, maximumMarks: 10 },
       }])
       result.limit = () => {
         limitCalls += 1
@@ -11207,117 +12013,38 @@ test('assignment submissions support a complete named course history without cha
     })
     assert.equal(historyResponse.status, 200)
     const history = await historyResponse.json()
-    assert.deepEqual(submissionFilter, {})
-    assert.equal(limitCalls, 0)
+    assert.deepEqual(submissionFilters, [
+      {},
+      {
+        enrollmentId: { $in: [enrollmentId] },
+        assignmentId: { $in: [assignmentId] },
+      },
+    ])
+    assert.equal(limitCalls, 1)
     assert.equal(history.submissions[0].studentName, 'Ada Lovelace')
     assert.equal(history.submissions[0].courseName, 'Assignment course')
     assert.equal(history.submissions[0].assignmentName, 'Final assignment')
     assert.equal(history.submissions[0].reviewStatus, 'approved')
+    assert.equal(history.submissions[0].gradingStatus, 'AI Graded')
+    assert.equal(history.submissions[0].aiEvaluation.totalMarks, 8)
 
     const queueResponse = await request('/admin/assignment-submissions', {
       role: 'main_admin',
       subject: adminId,
     })
     assert.equal(queueResponse.status, 200)
-    assert.deepEqual(submissionFilter, { reviewStatus: { $in: ['pending', null] } })
+    assert.deepEqual((await queueResponse.json()).submissions, [])
+    assert.equal(submissionFilters.length, 2)
     assert.equal(limitCalls, 1)
   } finally {
     restores.reverse().forEach((restore) => restore())
   }
 })
 
-test('approving a required assignment submission can issue the student certificate', async () => {
-  const adminId = '68a000000000000000000111'
-  const studentId = '68a000000000000000000112'
-  const courseId = '68a000000000000000000113'
-  const enrollmentId = '68a000000000000000000114'
-  const submissionId = '68a000000000000000000115'
-  const assignmentId = '68a000000000000000000116'
-  const certificateId = '68a000000000000000000117'
-  let enrollmentProgressUpdate
-  const course = {
-    _id: courseId,
-    title: 'Assignment course',
-    modules: [{
-      contentItems: [{ _id: assignmentId, type: 'assignment', title: 'Final assignment' }],
-    }],
-    assignments: [],
-    quizzes: [],
-  }
-  let certificateDocument
-  const restores = [
-    stub(Admin, 'findById', () => queryResult({
-      _id: adminId,
-      username: 'admin',
-      email: 'admin@example.invalid',
-      role: 'main_admin',
-      status: 'active',
-      isActive: true,
-    })),
-    stub(Student, 'findById', () => queryResult({
-      _id: studentId,
-      fullName: 'Ada Lovelace',
-      role: 'student',
-      status: 'active',
-      isActive: true,
-    })),
-    stub(AssignmentSubmission, 'findByIdAndUpdate', async (_id, update) => ({
-      _id: submissionId,
-      userId: studentId,
-      enrollmentId,
-      courseId,
-      assignmentId,
-      ...update.$set,
-    })),
-    stub(AssignmentSubmission, 'find', () => {
-      const result = Promise.resolve([{ assignmentId, reviewStatus: 'approved', submittedAt: new Date() }])
-      result.select = () => result
-      result.sort = () => result
-      result.lean = () => result
-      return result
-    }),
-    stub(Enrollment, 'findById', () => ({
-      populate() { return this },
-      lean: async () => ({ _id: enrollmentId, userId: studentId, courseId: course, status: 'active' }),
-    })),
-    stub(Enrollment, 'updateOne', async (_filter, update) => {
-      enrollmentProgressUpdate = update
-      return { matchedCount: 1 }
-    }),
-    stub(Certificate, 'findOne', () => queryResult(null)),
-    stub(Certificate, 'findOneAndUpdate', (_query, update) => {
-      certificateDocument = update.$setOnInsert
-      return queryResult({ _id: certificateId, ...certificateDocument })
-    }),
-    stub(CertificateTemplate, 'findById', () => queryResult({ activeTemplateId: 'template-current' })),
-  ]
-
-  try {
-    const response = await request(`/admin/assignment-submissions/${submissionId}/review`, {
-      role: 'main_admin',
-      subject: adminId,
-      method: 'PATCH',
-      body: { reviewStatus: 'approved' },
-    })
-    assert.equal(response.status, 200)
-    assert.equal((await response.json()).reviewStatus, 'approved')
-    assert.equal(certificateDocument.studentName, 'Ada Lovelace')
-    assert.equal(certificateDocument.courseName, 'Assignment course')
-    assert.equal(certificateDocument.templateId, 'template-current')
-    assert.deepEqual(certificateDocument.requirementSnapshot, ['assignment:Final assignment'])
-    assert.deepEqual(enrollmentProgressUpdate, { $set: { status: 'completed' } })
-  } finally {
-    restores.reverse().forEach((restore) => restore())
-  }
-})
-
-test('assignment approval does not evaluate certificate eligibility for a different enrollment course', async () => {
+test('legacy assignment approve and reject actions are disabled', async () => {
   const adminId = '68a000000000000000000121'
-  const studentId = '68a000000000000000000122'
-  const courseId = '68a000000000000000000123'
-  const otherCourseId = '68a000000000000000000124'
-  const enrollmentId = '68a000000000000000000125'
-  const submissionId = '68a000000000000000000126'
+  const submissionId = '68a000000000000000000122'
+  let updateCount = 0
   const restores = [
     stub(Admin, 'findById', () => queryResult({
       _id: adminId,
@@ -11327,37 +12054,24 @@ test('assignment approval does not evaluate certificate eligibility for a differ
       status: 'active',
       isActive: true,
     })),
-    stub(AssignmentSubmission, 'findByIdAndUpdate', async (_id, update) => ({
-      _id: submissionId,
-      userId: studentId,
-      enrollmentId,
-      courseId,
-      assignmentId: '68a000000000000000000127',
-      ...update.$set,
-    })),
-    stub(Enrollment, 'findById', () => ({
-      populate() { return this },
-      lean: async () => ({
-        _id: enrollmentId,
-        userId: studentId,
-        courseId: { _id: otherCourseId, title: 'Different course' },
-        status: 'active',
-      }),
-    })),
-    stub(Student, 'findById', () => {
-      throw new Error('Certificate eligibility must not be checked for a different course')
+    stub(AssignmentSubmission, 'findByIdAndUpdate', async () => {
+      updateCount += 1
+      return null
     }),
   ]
 
   try {
-    const response = await request(`/admin/assignment-submissions/${submissionId}/review`, {
-      role: 'main_admin',
-      subject: adminId,
-      method: 'PATCH',
-      body: { reviewStatus: 'approved' },
-    })
-    assert.equal(response.status, 200)
-    assert.equal((await response.json()).reviewStatus, 'approved')
+    for (const reviewStatus of ['approved', 'rejected']) {
+      const response = await request(`/admin/assignment-submissions/${submissionId}/review`, {
+        role: 'main_admin',
+        subject: adminId,
+        method: 'PATCH',
+        body: { reviewStatus },
+      })
+      assert.equal(response.status, 410)
+      assert.match((await response.json()).message, /Routine assignment approval is disabled/)
+    }
+    assert.equal(updateCount, 0)
   } finally {
     restores.reverse().forEach((restore) => restore())
   }

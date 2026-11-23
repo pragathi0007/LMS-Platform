@@ -23,6 +23,7 @@ import ReferralCodeDailyLimit from '../models/ReferralCodeDailyLimit.js'
 import ReferralCodeUserLimit from '../models/ReferralCodeUserLimit.js'
 import RefreshSession from '../models/RefreshSession.js'
 import StudentProfile from '../models/StudentProfile.js'
+import { removeLegacyUniqueAssignmentSubmissionIndexes } from '../utils/assignment-submission-indexes.js'
 
 const requiredModels = [
   Admin,
@@ -97,6 +98,19 @@ export async function connectToDatabase() {
         )
       } catch (error) {
         if (error?.cause?.code !== 48) throw error
+      }
+    }
+    if (model === AssignmentSubmission) {
+      const removedIndexes = await runDatabaseOperation(
+        'removeLegacyUniqueAssignmentIndexes',
+        model.collection.name,
+        () => removeLegacyUniqueAssignmentSubmissionIndexes(model.collection),
+      )
+      if (removedIndexes.length) {
+        console.warn(JSON.stringify({
+          event: 'assignment_submission_legacy_unique_indexes_removed',
+          indexNames: removedIndexes,
+        }))
       }
     }
     await runDatabaseOperation(

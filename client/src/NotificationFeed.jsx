@@ -64,6 +64,12 @@ function getNotificationStyle(notification) {
       priorityLabel: 'Review',
       priorityTone: 'medium',
     },
+    assignment_human_review_requested: {
+      typeLabel: 'Assignment re-evaluation',
+      typeTone: 'attention',
+      priorityLabel: 'Action needed',
+      priorityTone: 'high',
+    },
   }[notification.type] || {
     typeLabel: 'Notification',
     typeTone: 'neutral',
@@ -118,7 +124,14 @@ function NotificationIcon({ type }) {
   )
 }
 
-export default function NotificationFeed({ role, onLogout, onOpenApprovals, onUnreadCountChange, limit }) {
+export default function NotificationFeed({
+  role,
+  onLogout,
+  onOpenApprovals,
+  onOpenAssignmentReviews,
+  onUnreadCountChange,
+  limit,
+}) {
   const studentUserId = role === 'student' ? getCurrentStudentNotificationUserId() : ''
   const cachedNotifications = role === 'student'
     ? getCachedStudentNotifications(studentUserId)
@@ -323,6 +336,15 @@ export default function NotificationFeed({ role, onLogout, onOpenApprovals, onUn
                           Review application
                         </button>
                       )}
+                      {notification.type === 'assignment_human_review_requested' && (
+                        <button
+                          type="button"
+                          className="notification-feed__action"
+                          onClick={onOpenAssignmentReviews}
+                        >
+                          Review assignment
+                        </button>
+                      )}
                     </div>
                   </article>
                 )
@@ -368,6 +390,11 @@ export default function NotificationFeed({ role, onLogout, onOpenApprovals, onUn
           {role === 'main_admin' && notification.type === 'independent_student_registered' && (
             <button type="button" className="notification-feed__action" onClick={onOpenApprovals}>
               Review application
+            </button>
+          )}
+          {role === 'main_admin' && notification.type === 'assignment_human_review_requested' && (
+            <button type="button" className="notification-feed__action" onClick={onOpenAssignmentReviews}>
+              Review assignment
             </button>
           )}
         </article>

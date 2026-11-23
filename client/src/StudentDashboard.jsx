@@ -42,6 +42,18 @@ const studentReferralCache = new Map()
 const studentReferralRequests = new Map()
 let studentDashboardCacheGeneration = 0
 let studentLearningCacheGeneration = 0
+const ASSIGNMENT_PASSING_PERCENTAGE = 75
+const HUMAN_REVIEW_REASON_OPTIONS = [
+  'The AI misunderstood my answer.',
+  'My answer is correct, but marks were deducted.',
+  'The AI did not consider all the points in my answer.',
+  'My practical examples or implementation were not evaluated correctly.',
+  'The marks do not match the assignment requirements.',
+  'The AI feedback is incorrect or irrelevant.',
+  'I believe I deserve more marks.',
+  'Other (Please specify).',
+]
+const HUMAN_REVIEW_OTHER_REASON = HUMAN_REVIEW_REASON_OPTIONS[7]
 const COURSE_NOTES_KEY = 'course-notes'
 const COURSE_CERTIFICATE_KEY = 'course-certificate'
 const COURSE_RESOURCES_KEY = 'course-resources'
@@ -758,6 +770,39 @@ async function fetchMyEnrollments(onLogout, signal) {
   return result.enrollments
 }
 
+async function fetchStudentRecommendations(onLogout, signal) {
+  const savedAuth = sessionStorage.getItem('lms.auth')
+  const auth = savedAuth ? JSON.parse(savedAuth) : null
+  if (typeof auth?.token !== 'string') {
+    onLogout()
+    throw new Error('Your session has ended. Please sign in again.')
+  }
+  const response = await fetchWithAuth(`${API_BASE_URL}/courses/recommendations`, {
+    headers: { Authorization: `Bearer ${auth.token}` },
+    signal,
+  }, API_BASE_URL, auth.token)
+  const result = await response.json()
+  if (isInvalidSessionResponse(response, result)) {
+    onLogout()
+    throw new Error('Your session has ended. Please sign in again.')
+  }
+  if (!response.ok) throw new Error(result.message || 'Course recommendations could not be loaded.')
+  if (
+    !Array.isArray(result.recommendations)
+    || !Number.isInteger(result.completedCourseCount)
+    || !Number.isInteger(result.availableCourseCount)
+    || typeof result.allAvailableCoursesCompleted !== 'boolean'
+  ) {
+    throw new Error('The server returned invalid course recommendations.')
+  }
+  return {
+    recommendations: result.recommendations,
+    completedCourseCount: result.completedCourseCount,
+    availableCourseCount: result.availableCourseCount,
+    allAvailableCoursesCompleted: result.allAvailableCoursesCompleted,
+  }
+}
+
 async function fetchStudentLearningSummary(onLogout, signal) {
   const savedAuth = sessionStorage.getItem('lms.auth')
   const auth = savedAuth ? JSON.parse(savedAuth) : null
@@ -1122,6 +1167,52 @@ function getCourseAssignments(course) {
   }))
 }
 
+function getAssignmentAcademicResult(submission, assignment) {
+  if (!submission) return null
+  const marks = Number(
+    submission.finalMarks
+      ?? submission.marksObtained
+      ?? submission.aiEvaluation?.totalMarks,
+  )
+  const maximumMarks = Number(
+    submission.aiEvaluation?.maximumMarks
+      ?? submission.humanEvaluation?.maximumMarks
+      ?? assignment?.points
+      ?? assignment?.maximumMarks,
+  )
+  if (
+    !Number.isFinite(marks)
+    || !Number.isFinite(maximumMarks)
+    || maximumMarks <= 0
+    || marks < 0
+    || marks > maximumMarks
+  ) return null
+
+  const scorePercentage = (marks / maximumMarks) * 100
+  return {
+    scorePercentage,
+    status: scorePercentage >= ASSIGNMENT_PASSING_PERCENTAGE ? 'Passed' : 'Failed',
+  }
+}
+
+function AssignmentAcademicBadge({ submission, assignment }) {
+  const result = getAssignmentAcademicResult(submission, assignment)
+  if (!result) return null
+  const isPassed = result.status === 'Passed'
+  return (
+    <span
+      className={`student-assignment-academic-result is-${isPassed ? 'passed' : 'failed'}`}
+      role="status"
+      aria-label={`${result.status} · ${Math.round(result.scorePercentage)}%`}
+    >
+      <span className="student-assignment-academic-result__icon" aria-hidden="true">
+        {isPassed ? '✓' : '!'}
+      </span>
+      {result.status}
+    </span>
+  )
+}
+
 function getLatestAssignmentSubmission(submissions, assignmentId) {
   return submissions
     .filter((submission) => String(submission.assignmentId) === String(assignmentId))
@@ -1130,9 +1221,27 @@ function getLatestAssignmentSubmission(submissions, assignmentId) {
 
 function getAssignmentRecordStatus(submission) {
   if (!submission) return 'pending'
+  if (['AI Graded', 'Re-evaluation Requested', 'Human Review', 'Final Result'].includes(submission.gradingStatus)) {
+    return 'graded'
+  }
+  if (['AI Grading', 'AI Grading Failed', 'Submitted'].includes(submission.gradingStatus)) return 'submitted'
   if (submission.reviewStatus === 'approved') return 'graded'
   if (submission.reviewStatus === 'pending') return 'submitted'
   return 'pending'
+}
+
+function getAssignmentStatusLabel(submission, status) {
+  if (submission?.gradingStatus) return submission.gradingStatus
+  if (submission?.reviewStatus === 'rejected') return 'Rejected'
+  if (status === 'graded') return 'Approved'
+  return status === 'submitted' ? 'Submitted' : 'Pending'
+}
+
+function getAssignmentWorkflowStatusLabel(submission) {
+  if (submission?.gradingStatus) return submission.gradingStatus
+  if (submission?.reviewStatus === 'approved') return 'Evaluated'
+  if (submission?.reviewStatus === 'rejected') return 'Changes Requested'
+  return 'Submitted'
 }
 
 function getLatestEnrollmentsByCourse(enrollments) {
@@ -1227,7 +1336,10 @@ function createStudentAssignmentRows(courseResults) {
   return courseResults.flatMap(({ enrollment, submissions }) => {
     const course = enrollment.courseId
     return getCourseAssignments(course).map((assignment) => {
-      const submission = getLatestAssignmentSubmission(submissions, assignment._id)
+      const assignmentSubmissions = submissions.filter((entry) => (
+        String(entry.assignmentId) === String(assignment._id)
+      ))
+      const submission = getLatestAssignmentSubmission(assignmentSubmissions, assignment._id)
       return {
         key: `${enrollment._id}:${assignment._id}`,
         courseId: String(course._id),
@@ -1235,6 +1347,7 @@ function createStudentAssignmentRows(courseResults) {
         enrollmentId: String(enrollment._id),
         assignment,
         submission,
+        submissionHistory: assignmentSubmissions,
         status: getAssignmentRecordStatus(submission),
       }
     })
@@ -1255,7 +1368,7 @@ async function fetchStudentAssignmentRows(onLogout) {
   }
 
   const courseResults = await Promise.all([...latestEnrollments.keys()].map(async (courseId) => {
-    const result = await fetchStudentPageCourseContent(courseId, onLogout)
+    const result = await fetchStudentCourseContent(courseId, onLogout)
     return { enrollment: result.enrollment, submissions: result.assignmentSubmissions }
   }))
   return createStudentAssignmentRows(courseResults)
@@ -1280,9 +1393,19 @@ function getCachedStudentAssignmentRows() {
 }
 
 function getDashboardAssignmentStatus(entry) {
+  const gradingStatus = entry.submission?.gradingStatus
+  const academicResult = getAssignmentAcademicResult(entry.submission, entry.assignment)
+  if (!gradingStatus && academicResult) return { label: 'Evaluated', tone: 'evaluated' }
+  if (gradingStatus) {
+    if (['AI Graded', 'Re-evaluation Requested', 'Human Review', 'Final Result'].includes(gradingStatus)) {
+      return { label: gradingStatus, tone: 'evaluated' }
+    }
+    if (gradingStatus === 'AI Grading Failed') return { label: gradingStatus, tone: 'rejected' }
+    return { label: gradingStatus, tone: 'submitted' }
+  }
   const reviewStatus = entry.submission?.reviewStatus
   if (!entry.submission) return { label: 'Pending', tone: 'pending' }
-  if (reviewStatus === 'approved') return { label: 'Approved', tone: 'approved' }
+  if (reviewStatus === 'approved') return { label: 'Evaluated', tone: 'evaluated' }
   if (reviewStatus === 'rejected') return { label: 'Rejected', tone: 'rejected' }
   if (reviewStatus === 'pending') return { label: 'Awaiting Review', tone: 'awaiting' }
   return { label: 'Submitted', tone: 'submitted' }
@@ -1366,6 +1489,7 @@ function StudentDashboardUpcomingAssignments({ onLogout }) {
               <strong>{entry.assignment.title || 'Assignment'}</strong>
               <span>{entry.courseName}</span>
               <small>{dueDateLabel}</small>
+              <AssignmentAcademicBadge submission={entry.submission} assignment={entry.assignment} />
             </span>
             <span className={`student-dashboard-assignment__status is-${status.tone}`}>{status.label}</span>
           </Link>
@@ -1390,169 +1514,152 @@ function StudentDashboardUpcomingAssignments({ onLogout }) {
 }
 
 function StudentResourcesPage({ onLogout }) {
-  const cachedEnrollments = getCachedStudentPageEnrollments()
-  const [enrollments, setEnrollments] = useState(cachedEnrollments)
-  const [isLoading, setIsLoading] = useState(!cachedEnrollments)
-  const [loadError, setLoadError] = useState('')
-  const [search, setSearch] = useState('')
-  const [selectedCourseId, setSelectedCourseId] = useState('all')
-  const [previewResource, setPreviewResource] = useState(null)
-  const [retryCount, setRetryCount] = useState(0)
+  const navigate = useNavigate()
+  const [recommendations, setRecommendations] = useState([])
+  const [recommendationSummary, setRecommendationSummary] = useState(null)
+  const [recommendationsLoading, setRecommendationsLoading] = useState(true)
+  const [recommendationsError, setRecommendationsError] = useState('')
+  const [recommendationsRetryCount, setRecommendationsRetryCount] = useState(0)
 
   useEffect(() => {
-    let isCurrent = true
-    if (!getCachedStudentPageEnrollments()) setIsLoading(true)
-    setLoadError('')
-    fetchStudentPageEnrollments(onLogout)
+    const controller = new AbortController()
+    let active = true
+    setRecommendationsLoading(true)
+    setRecommendationsError('')
+    setRecommendationSummary(null)
+    fetchStudentRecommendations(onLogout, controller.signal)
       .then((result) => {
-        if (isCurrent) setEnrollments(result)
+        if (active) {
+          setRecommendations(result.recommendations)
+          setRecommendationSummary({
+            completedCourseCount: result.completedCourseCount,
+            availableCourseCount: result.availableCourseCount,
+            allAvailableCoursesCompleted: result.allAvailableCoursesCompleted,
+          })
+        }
       })
       .catch((error) => {
-        if (isCurrent) {
-          setLoadError(error instanceof Error ? error.message : 'Learning resources could not be loaded.')
+        if (active && error?.name !== 'AbortError') {
+          setRecommendationsError(error instanceof Error ? error.message : 'Course recommendations could not be loaded.')
         }
       })
       .finally(() => {
-        if (isCurrent) setIsLoading(false)
+        if (active) setRecommendationsLoading(false)
       })
-    return () => { isCurrent = false }
-  }, [onLogout, retryCount])
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [onLogout, recommendationsRetryCount])
 
-  const enrolledCourses = [...getLatestEnrollmentsByCourse(enrollments || []).entries()]
-    .flatMap(([courseId, enrollment]) => {
-      const course = enrollment.courseId
-      return course && typeof course === 'object'
-        ? [{ id: courseId, title: course.title || 'Course' }]
-        : []
-    })
-  const resources = getStudentResourceRecords(enrollments || [])
-  const visibleResources = resources.filter((resource) => {
-    const matchesCourse = selectedCourseId === 'all' || resource.courseId === selectedCourseId
-    const term = search.trim().toLocaleLowerCase()
-    const matchesSearch = !term || [resource.title, resource.topic, resource.courseName]
-      .some((value) => value.toLocaleLowerCase().includes(term))
-    return matchesCourse && matchesSearch
-  })
+  useEffect(() => {
+    const refreshRecommendations = () => setRecommendationsRetryCount((count) => count + 1)
+    window.addEventListener(STUDENT_LEARNING_PROGRESS_UPDATED_EVENT, refreshRecommendations)
+    return () => window.removeEventListener(STUDENT_LEARNING_PROGRESS_UPDATED_EVENT, refreshRecommendations)
+  }, [])
+
+  const noRecommendationsMessage = !recommendationSummary
+    ? 'Recommendations are not available right now.'
+    : recommendationSummary.availableCourseCount === 0
+      ? 'There are no courses currently available. Check back when new courses are published.'
+      : recommendationSummary.allAvailableCoursesCompleted
+        ? 'You have completed all currently available courses. Check back when new courses are published.'
+        : recommendationSummary.completedCourseCount === 0
+          ? 'No new beginner-friendly recommendations are available right now. Check back as courses become available.'
+          : 'No new courses currently match your completed learning. Check back as new courses are published.'
 
   return (
     <div className="student-resource-library">
       <header className="student-resource-library__intro">
-        <p className="student-resource-library__eyebrow">KEEP EXPLORING</p>
-        <h1>Learning Resources</h1>
-        <p>Explore study materials and learning resources for your enrolled courses.</p>
+        <p className="student-resource-library__eyebrow">YOUR NEXT STEP</p>
+        <h1>Upgrade Yourself</h1>
+        <p>Course suggestions based on all of your completed learning.</p>
       </header>
 
-      <section className="student-resource-library__filters" aria-label="Filter learning resources">
-        <label className="student-resource-library__search">
-          <Icon name="search" size={20} />
-          <input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search resources by title or topic..."
-            aria-label="Search resources by title or topic"
-          />
-        </label>
-        <label className="student-resource-library__course-filter">
-          <span>Filter by Course</span>
-          <select
-            value={selectedCourseId}
-            onChange={(event) => setSelectedCourseId(event.target.value)}
-            disabled={enrolledCourses.length === 0}
-            aria-label="Filter resources by course"
-          >
-            <option value="all">All Enrolled Courses ({enrolledCourses.length})</option>
-            {enrolledCourses.map((course) => (
-              <option key={course.id} value={course.id}>{course.title}</option>
-            ))}
-          </select>
-        </label>
-      </section>
-
-      {loadError && (
-        <div className="student-resource-library__error" role="alert">
-          <span>{loadError}</span>
-          <button type="button" onClick={() => setRetryCount((count) => count + 1)}>Try again</button>
-        </div>
-      )}
-
-      {isLoading && !enrollments ? (
-        <p className="student-resource-library__state" role="status" aria-busy="true">Loading your learning resources...</p>
-      ) : visibleResources.length ? (
-        <div className="student-resource-library__grid">
-          {visibleResources.map((resource) => (
-            <article className="student-resource-card" key={resource.key}>
-              <div className="student-resource-card__topline">
-                <span className="student-resource-card__format">{resource.format}</span>
-                {formatStudentResourceSize(resource.bytes) && (
-                  <span className="student-resource-card__size">{formatStudentResourceSize(resource.bytes)}</span>
-                )}
-              </div>
-              <h2>{resource.title}</h2>
-              <p className="student-resource-card__topic">{resource.topic}</p>
-              <footer>
-                <time dateTime={resource.date || undefined}>{formatStudentResourceDate(resource.date)}</time>
-                <div className="student-resource-card__actions">
-                  <button type="button" onClick={() => setPreviewResource(resource)}>
-                    <Icon name="eye" size={17} />
-                    Preview
-                  </button>
-                  <a href={resource.url} download={resource.title}>
-                    <Icon name="download" size={17} />
-                    Download
-                  </a>
-                </div>
-              </footer>
-            </article>
-          ))}
-        </div>
-      ) : !isLoading && !loadError ? (
-        <div className="student-resource-library__state">
-          <h2>
-            {resources.length
-              ? 'No resources match your search'
-              : enrolledCourses.length
-                ? 'No learning materials yet'
-                : 'No enrolled courses yet'}
-          </h2>
-          <p>
-            {resources.length
-              ? 'Try another title or topic, or select a different course.'
-              : enrolledCourses.length
-                ? 'Course materials will appear here when they are shared with your enrolled courses.'
-                : 'Enroll in a course to find its study materials here.'}
-          </p>
-          {(search || selectedCourseId !== 'all') && (
-            <button
-              type="button"
-              onClick={() => {
-                setSearch('')
-                setSelectedCourseId('all')
-              }}
-            >Clear filters</button>
-          )}
-        </div>
-      ) : null}
-
-      {previewResource && (
-        <div
-          className="student-resource-preview"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Preview ${previewResource.title}`}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) setPreviewResource(null)
-          }}
-        >
-          <div className="student-resource-preview__panel">
-            <header>
-              <strong>{previewResource.title}</strong>
-              <button type="button" onClick={() => setPreviewResource(null)} aria-label="Close preview">×</button>
-            </header>
-            <iframe title={`Preview of ${previewResource.title}`} src={previewResource.url} />
+      <section className="student-recommendations" aria-label="Recommended for You">
+        {recommendationsError ? (
+          <div className="student-resource-library__error" role="alert">
+            <span>{recommendationsError}</span>
+            <button type="button" onClick={() => setRecommendationsRetryCount((count) => count + 1)}>Try again</button>
           </div>
-        </div>
-      )}
+        ) : recommendationsLoading ? (
+          <p className="student-recommendations__state" role="status" aria-busy="true">Finding your next courses...</p>
+        ) : recommendations.length ? (
+          <div className="student-recommendations__grid">
+            {recommendations.map((course) => (
+              <article className="student-resource-recommendation-card" key={course.id}>
+                {course.thumbnailUrl && (
+                  <img
+                    className="student-resource-recommendation-card__thumbnail"
+                    src={course.thumbnailUrl}
+                    alt={`${course.title} course thumbnail`}
+                  />
+                )}
+                <div className="student-resource-recommendation-card__topline">
+                  <span>Recommended course</span>
+                  <span>{[course.category, course.difficulty].filter(Boolean).join(' · ')}</span>
+                </div>
+                <h3>{course.title}</h3>
+                {course.description && <p className="student-resource-recommendation-card__description">{course.description}</p>}
+                {course.estimatedDurationMinutes > 0 && (
+                  <p className="student-resource-recommendation-card__duration">
+                    Estimated duration: {course.estimatedDurationMinutes >= 60
+                      ? `${Math.floor(course.estimatedDurationMinutes / 60)} hr${course.estimatedDurationMinutes >= 120 ? 's' : ''}${course.estimatedDurationMinutes % 60 ? ` ${course.estimatedDurationMinutes % 60} min` : ''}`
+                      : `${course.estimatedDurationMinutes} min`}
+                  </p>
+                )}
+                <div className="student-resource-recommendation-card__connection">
+                  <strong>
+                    {course.basedOnCourses?.length
+                      ? course.basedOnCourses.length > 1
+                        ? 'Based on your completed courses'
+                        : 'Based on your completed course'
+                      : 'A beginner-friendly starting point'}
+                  </strong>
+                  {course.basedOnCourses?.length
+                    ? <ul>{course.basedOnCourses.map((entry) => <li key={entry.id}>{entry.title}</li>)}</ul>
+                    : <span>{course.category}</span>}
+                </div>
+                <section>
+                  <h4>Why recommended?</h4>
+                  <p>{course.why}</p>
+                </section>
+                {course.basedOnCourses?.length > 0 && (
+                  <section>
+                    <h4>How it complements your learning</h4>
+                    <ul>{course.basedOnCourses.map((entry) => <li key={entry.id}>{entry.complements}</li>)}</ul>
+                  </section>
+                )}
+                {course.combinationBenefits?.length > 0 && (
+                  <section>
+                    <h4>How combining these courses improves your skills</h4>
+                    <ul>{course.combinationBenefits.map((benefit) => <li key={benefit}>{benefit}</li>)}</ul>
+                  </section>
+                )}
+                <section>
+                  <h4>Skills you will gain</h4>
+                  {course.skills.length ? (
+                    <ul>{course.skills.map((skill) => <li key={skill}>{skill}</li>)}</ul>
+                  ) : <p>Course skills have not been listed yet.</p>}
+                </section>
+                <section>
+                  <h4>Practical applications and benefits</h4>
+                  <ul>{course.benefits.map((benefit) => <li key={benefit}>{benefit}</li>)}</ul>
+                </section>
+                <button
+                  type="button"
+                  className="student-resource-recommendation-card__explore"
+                  onClick={() => navigate(`/student/course/${encodeURIComponent(course.id)}`)}
+                >
+                  Explore Course
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className="student-recommendations__state">{noRecommendationsMessage}</p>
+        )}
+      </section>
     </div>
   )
 }
@@ -1568,6 +1675,9 @@ function StudentAssignmentsPage({ onLogout, onLearningDataChanged }) {
   const [activeAssignmentKey, setActiveAssignmentKey] = useState('')
   const [refreshToken, setRefreshToken] = useState(0)
   const hasAssignmentDataRef = useRef(initialAssignments !== null)
+  const hasPendingGrading = assignments.some(({ submission }) => (
+    ['Submitted', 'AI Grading'].includes(submission?.gradingStatus)
+  ))
 
   useEffect(() => {
     let active = true
@@ -1595,15 +1705,18 @@ function StudentAssignmentsPage({ onLogout, onLearningDataChanged }) {
 
   useEffect(() => {
     const refresh = () => {
-      if (document.visibilityState === 'visible') setRefreshToken((current) => current + 1)
+      if (document.visibilityState === 'visible') {
+        invalidateStudentLearningPageCaches()
+        setRefreshToken((current) => current + 1)
+      }
     }
-    const intervalId = window.setInterval(refresh, 30000)
+    const intervalId = window.setInterval(refresh, hasPendingGrading ? 3000 : 30000)
     window.addEventListener('focus', refresh)
     return () => {
       window.clearInterval(intervalId)
       window.removeEventListener('focus', refresh)
     }
-  }, [])
+  }, [hasPendingGrading])
 
   const activeAssignment = assignments.find(({ key }) => key === activeAssignmentKey) || null
   const courseAssignments = selectedCourseId === 'all'
@@ -1624,11 +1737,26 @@ function StudentAssignmentsPage({ onLogout, onLearningDataChanged }) {
   })
   const courses = [...new Map(assignments.map(({ courseId, courseName }) => [courseId, courseName])).entries()]
   function updateSubmission(entryKey, submission) {
-    setAssignments((current) => current.map((entry) => (
-      entry.key === entryKey
-        ? { ...entry, submission, status: getAssignmentRecordStatus(submission) }
-        : entry
-    )))
+    setAssignments((current) => current.map((entry) => {
+      if (entry.key !== entryKey) return entry
+      const history = entry.submissionHistory || (entry.submission ? [entry.submission] : [])
+      const previousSubmission = history.find((item) => String(item._id) === String(submission._id))
+      const updatedSubmission = {
+        ...previousSubmission,
+        ...submission,
+        attemptState: submission.attemptState || previousSubmission?.attemptState,
+      }
+      const submissionHistory = previousSubmission
+        ? history.map((item) => String(item._id) === String(submission._id) ? updatedSubmission : item)
+        : [updatedSubmission, ...history]
+      const latestSubmission = getLatestAssignmentSubmission(submissionHistory, entry.assignment._id)
+      return {
+        ...entry,
+        submission: latestSubmission,
+        submissionHistory,
+        status: getAssignmentRecordStatus(latestSubmission),
+      }
+    }))
     const entry = assignments.find(({ key }) => key === entryKey)
     if (entry) {
       studentCourseContentCache.delete(getStudentCourseContentCacheKey(entry.courseId))
@@ -1752,7 +1880,7 @@ function StudentAssignmentsPage({ onLogout, onLearningDataChanged }) {
             const hasMarks = submission?.marksObtained !== null
               && submission?.marksObtained !== undefined
               && Number.isFinite(Number(submission.marksObtained))
-            const statusLabel = rejected ? 'Rejected' : status === 'graded' ? 'Approved' : status === 'submitted' ? 'Submitted' : 'Pending'
+            const statusLabel = rejected ? 'Rejected' : getAssignmentStatusLabel(submission, status)
             const actionLabel = rejected ? 'Resubmit' : status === 'graded' ? 'View Details' : status === 'submitted' ? 'View Submission' : 'View & Submit'
             return (
               <article className="student-assignment-item" key={entry.key}>
@@ -1767,8 +1895,11 @@ function StudentAssignmentsPage({ onLogout, onLearningDataChanged }) {
                   <Icon name="clock" size={14} />
                   <span>{assignment.dueDate ? `Due: ${formatResultDate(assignment.dueDate)}` : 'No due date'}</span>
                 </div>
-                <span className={`student-assignment-item__status is-${rejected ? 'rejected' : status === 'graded' ? 'graded' : status}`}>
-                  {statusLabel}
+                <span className="student-assignment-item__status-stack">
+                  <span className={`student-assignment-item__status is-${rejected ? 'rejected' : status === 'graded' ? 'graded' : status}`}>
+                    {statusLabel}
+                  </span>
+                  <AssignmentAcademicBadge submission={submission} assignment={assignment} />
                 </span>
                 {status === 'graded' && hasMarks ? (
                   <span className="student-assignment-item__score">
@@ -1975,6 +2106,9 @@ function StudentResultsPage({ onLogout }) {
     courseId: course.courseId,
     courseName: course.course.title || 'Course',
     assignmentTitle: getCourseAssignmentTitle(course.course, submission.assignmentId),
+    assignment: getCourseAssignments(course.course).find((entry) => (
+      String(entry._id) === String(submission.assignmentId)
+    )),
   }))).sort((left, right) => new Date(right.submittedAt).getTime() - new Date(left.submittedAt).getTime())
   const scoredAttempts = allQuizAttempts.filter((attempt) => attempt.score !== null)
   const averageScore = scoredAttempts.length
@@ -2099,12 +2233,14 @@ function StudentResultsPage({ onLogout }) {
             {activeTab === 'assignments' && (
               allAssignments.length
                 ? <table className="student-results__table">
-                    <thead><tr><th>Assignment</th><th>Course</th><th>Status</th><th>Submitted</th><th /></tr></thead>
+                    <thead><tr><th>Assignment</th><th>Course</th><th>Grading status</th><th>Score</th><th>Result</th><th>Submitted</th><th /></tr></thead>
                     <tbody>{allAssignments.map((assignment) => (
                       <tr key={assignment._id}>
                         <td>{assignment.assignmentTitle}</td>
                         <td>{assignment.courseName}</td>
-                        <td><span className={`student-results__status is-${assignment.reviewStatus === 'approved' ? 'completed' : assignment.reviewStatus === 'rejected' ? 'not-started' : 'in-progress'}`}>{assignment.reviewStatus === 'approved' ? 'Approved' : assignment.reviewStatus === 'rejected' ? 'Changes Requested' : 'In Review'}</span></td>
+                        <td><span className={`student-results__status is-${assignment.gradingStatus === 'AI Graded' || assignment.gradingStatus === 'Re-evaluation Requested' || assignment.gradingStatus === 'Human Review' || assignment.gradingStatus === 'Final Result' ? 'evaluated' : assignment.gradingStatus === 'AI Grading Failed' ? 'not-started' : 'in-progress'}`}>{getAssignmentWorkflowStatusLabel(assignment)}</span></td>
+                        <td>{Number.isFinite(assignment.finalMarks) ? assignment.finalMarks : Number.isFinite(assignment.marksObtained) ? assignment.marksObtained : '—'} / {assignment.aiEvaluation?.maximumMarks ?? assignment.assignment?.points ?? assignment.assignment?.maximumMarks ?? '—'}</td>
+                        <td><AssignmentAcademicBadge submission={assignment} assignment={assignment.assignment} /></td>
                         <td>{formatResultDate(assignment.submittedAt)}</td>
                         <td><button className="student-results__details" type="button" onClick={() => openCourse(assignment.courseId)}>Open Course <Icon name="arrow" size={15} /></button></td>
                       </tr>
@@ -2392,9 +2528,15 @@ function getStudentContentLabel(type) {
   }[type] || 'Course content'
 }
 
-function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submissions, onSubmitted, onLearningDataChanged, onLogout, showHeader = true, canSubmit = true }) {
+function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submissions, onSubmitted, onLearningDataChanged, onLogout, onContinueLearning, showHeader = true, canSubmit = true }) {
   const [file, setFile] = useState(null)
   const [submitting, setSubmitting] = useState(false)
+  const [reviewRequesting, setReviewRequesting] = useState(false)
+  const [reviewFormOpen, setReviewFormOpen] = useState(false)
+  const [selectedReviewReason, setSelectedReviewReason] = useState('')
+  const [otherReviewExplanation, setOtherReviewExplanation] = useState('')
+  const [reviewComments, setReviewComments] = useState('')
+  const [clockNow, setClockNow] = useState(Date.now())
   const [error, setError] = useState('')
   const [isDragging, setIsDragging] = useState(false)
   const [filePreviewUrl, setFilePreviewUrl] = useState('')
@@ -2402,12 +2544,74 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
   const assignmentSubmissions = submissions.filter((submission) => (
     String(submission.assignmentId) === String(assignment._id)
   ))
-  const latestSubmission = assignmentSubmissions
+  const latestRecord = assignmentSubmissions
     .slice()
     .sort((left, right) => new Date(right.submittedAt || 0).getTime() - new Date(left.submittedAt || 0).getTime())[0]
   const downloadableSubmissions = assignmentSubmissions.filter((submission) => (
     submission._id && submission.fileName
   ))
+  const latestSubmission = assignmentSubmissions
+    .filter((submission) => (
+      submission.academicStatus === 'Passed'
+      || submission.academicStatus === 'Failed'
+      || submission.aiEvaluation
+    ))
+    .slice()
+    .sort((left, right) => new Date(right.submittedAt || 0).getTime() - new Date(left.submittedAt || 0).getTime())[0]
+    || latestRecord
+  const attemptState = assignmentSubmissions.find((submission) => submission.attemptState)?.attemptState || {
+    maxAttempts: 3,
+    currentAttemptNumber: latestRecord?.attemptNumber || 0,
+    attemptsUsed: 0,
+    failedAttempts: 0,
+    remainingAttempts: 3,
+    canSubmit: !latestRecord,
+    hasPassed: false,
+    hasTechnicalFailure: false,
+    hasPendingGrading: false,
+    hasPendingHumanReview: false,
+    isLocked: false,
+    lockoutUntil: null,
+    retrySubmissionId: null,
+  }
+  const lockoutUntilTime = attemptState.lockoutUntil ? new Date(attemptState.lockoutUntil).getTime() : 0
+  const isLocked = Boolean(lockoutUntilTime > clockNow)
+  const lockoutExpired = Boolean(lockoutUntilTime && lockoutUntilTime <= clockNow)
+  const failedAttempts = lockoutExpired
+    ? 0
+    : Number.isInteger(attemptState.failedAttempts)
+      ? attemptState.failedAttempts
+      : 0
+  const remainingAttempts = lockoutExpired
+    ? 3
+    : Number.isInteger(attemptState.remainingAttempts)
+      ? attemptState.remainingAttempts
+      : Math.max(0, 3 - failedAttempts)
+  const attemptsUsed = lockoutExpired
+    ? 0
+    : Number.isInteger(attemptState.attemptsUsed)
+      ? attemptState.attemptsUsed
+      : failedAttempts
+  const canSubmitAttempt = canSubmit
+    && !attemptState.hasPassed
+    && !attemptState.hasPendingGrading
+    && !attemptState.hasPendingHumanReview
+    && !isLocked
+    && remainingAttempts > 0
+  const displayAttemptNumber = lockoutExpired
+    ? 1
+    : attemptState.hasPassed || attemptState.hasPendingGrading || attemptState.hasPendingHumanReview
+      ? latestRecord?.attemptNumber || attemptState.currentAttemptNumber || 1
+      : attemptState.nextAttemptNumber || latestRecord?.attemptNumber || 1
+  const lockoutRemainingMs = isLocked ? lockoutUntilTime - clockNow : 0
+  const lockoutCountdown = [
+    Math.floor(lockoutRemainingMs / 3_600_000),
+    Math.floor((lockoutRemainingMs % 3_600_000) / 60_000),
+    Math.floor((lockoutRemainingMs % 60_000) / 1000),
+  ].map((value) => String(value).padStart(2, '0')).join(':')
+  const isWaitingForGrading = submitting
+    || attemptState.hasPendingGrading
+    || ['Submitted', 'AI Grading'].includes(latestRecord?.gradingStatus)
 
   useEffect(() => {
     if (!file) {
@@ -2419,11 +2623,17 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
     return () => URL.revokeObjectURL(previewUrl)
   }, [file])
 
+  useEffect(() => {
+    if (!lockoutUntilTime || lockoutUntilTime <= Date.now()) return undefined
+    const timerId = window.setInterval(() => setClockNow(Date.now()), 1000)
+    return () => window.clearInterval(timerId)
+  }, [lockoutUntilTime])
+
   function chooseAssignmentFile(candidate) {
     if (!candidate) return
     const extension = candidate.name.slice(candidate.name.lastIndexOf('.')).toLowerCase()
-    if (!['.pdf', '.docx', '.txt'].includes(extension)) {
-      setError('Choose a PDF, DOCX, or TXT file.')
+    if (!['.pdf', '.docx', '.txt', '.jpg', '.jpeg', '.png', '.webp'].includes(extension)) {
+      setError('Choose a PDF, DOCX, TXT, JPEG, PNG, or WEBP file.')
       return
     }
     if (!candidate.size || candidate.size > 10 * 1024 * 1024) {
@@ -2441,6 +2651,7 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
   }
 
   function getSubmissionStatusLabel(submission) {
+    if (submission.gradingStatus) return submission.gradingStatus
     if (submission.reviewStatus === 'approved') return 'Approved'
     if (submission.reviewStatus === 'rejected') return 'Rejected — resubmission required'
     return 'Awaiting Admin Review'
@@ -2474,16 +2685,62 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
         onLogout()
         return
       }
+      if (result.submission?._id) {
+        onSubmitted(result.submission)
+        onLearningDataChanged()
+      }
       if (!response.ok) throw new Error(result.message || 'Your assignment could not be submitted.')
       if (!result.submission?._id) throw new Error('The server did not confirm your assignment submission.')
-      onSubmitted(result.submission)
       setFile(null)
       form.reset()
-      onLearningDataChanged()
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : 'Your assignment could not be submitted.')
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  async function requestHumanReview(event) {
+    event.preventDefault()
+    if (!latestSubmission?._id) return
+    setReviewRequesting(true)
+    setError('')
+    try {
+      const savedAuth = sessionStorage.getItem('lms.auth')
+      const auth = savedAuth ? JSON.parse(savedAuth) : null
+      if (typeof auth?.token !== 'string') {
+        onLogout()
+        return
+      }
+      const response = await fetchWithAuth(`${API_BASE_URL}/assignment-submissions/${encodeURIComponent(latestSubmission._id)}/human-review-requests`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          reasons: selectedReviewReason ? [selectedReviewReason] : [],
+          otherExplanation: otherReviewExplanation,
+          comments: reviewComments,
+        }),
+      }, API_BASE_URL, auth.token)
+      const result = await response.json()
+      if (isInvalidSessionResponse(response, result)) {
+        onLogout()
+        return
+      }
+      if (!response.ok) throw new Error(result.message || 'The human re-evaluation could not be requested.')
+      if (!result.submission?._id) throw new Error('The server did not confirm your re-evaluation request.')
+      onSubmitted(result.submission)
+      onLearningDataChanged()
+      setReviewFormOpen(false)
+      setSelectedReviewReason('')
+      setOtherReviewExplanation('')
+      setReviewComments('')
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'The human re-evaluation could not be requested.')
+    } finally {
+      setReviewRequesting(false)
     }
   }
 
@@ -2495,10 +2752,11 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
           <h2>{assignment.title}</h2>
           <span className="student-course-assignment-view__badge"><Icon name="clipboardCheck" size={13} />Assignment</span>
           {latestSubmission && (
-            <span className={`student-course-assignment-view__status is-${latestSubmission.reviewStatus || 'pending'}`}>
+            <span className={`student-course-assignment-view__status is-${latestSubmission.gradingStatus || latestSubmission.reviewStatus === 'approved' || getAssignmentAcademicResult(latestSubmission, assignment) ? 'evaluated' : latestSubmission.reviewStatus || 'pending'}`}>
               {getSubmissionStatusLabel(latestSubmission)}
             </span>
           )}
+          {latestSubmission && <AssignmentAcademicBadge submission={latestSubmission} assignment={assignment} />}
         </header>
       )}
       {assignment.description && <p className="student-course-activity__instructions">{assignment.description}</p>}
@@ -2519,13 +2777,51 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
           <span>{Number(assignment.points) || 0} points</span>
         </div>
       )}
+      <div className="student-assignment-attempt-summary">
+        <strong>Attempted: {attemptsUsed} of 3</strong>
+        <span>Remaining: {remainingAttempts}</span>
+      </div>
+      {isLocked && (
+        <div className="student-assignment-attempt-lockout" role="status">
+          <p>You have used all 3 attempts and have not achieved the required passing score of 75%. You can submit again after the 24-hour waiting period.</p>
+          <strong>Next submission available in {lockoutCountdown}</strong>
+        </div>
+      )}
+      {lockoutExpired && !attemptState.hasPassed && (
+        <p className="student-assignment-attempt-unlocked" role="status">
+          Your waiting period has ended. Your attempts have reset, and you can submit again.
+        </p>
+      )}
+      {attemptState.hasPassed && (
+        <p className="student-assignment-attempt-passed" role="status">
+          This assignment is passed. Further submissions are disabled.
+        </p>
+      )}
+      {isWaitingForGrading && (
+        <div className="student-assignment-attempt-pending" role="status">
+          <strong>Assignment Being Processed</strong>
+          <p>
+            Your assignment is being evaluated. Until then, continue your learning.
+          </p>
+          {!submitting && latestRecord?._id && onContinueLearning && (
+            <button type="button" className="student-button" onClick={onContinueLearning}>
+              Continue Learning
+            </button>
+          )}
+        </div>
+      )}
+      {attemptState.hasPendingHumanReview && (
+        <p className="student-assignment-attempt-pending" role="status">
+          A human re-evaluation is pending. You can submit another attempt after the review is complete.
+        </p>
+      )}
       {error && <p className="student-courses__message is-error" role="alert">{error}</p>}
-      {canSubmit && (
+      {canSubmitAttempt && (
         <form className={`student-assignment-submit${showHeader ? ' student-assignment-submit--card' : ''}`} onSubmit={submitAssignment}>
           {showHeader && (
             <div className="student-assignment-submit__heading">
               <span className="student-assignment-submit__upload-icon"><Icon name="file" size={20} /></span>
-              <span><strong>Upload your work</strong><small>Upload a PDF, DOCX, or TXT file (max 10 MB)</small></span>
+              <span><strong>{latestRecord ? 'Resubmit Assignment' : 'Upload your work'}</strong><small>Upload a PDF, DOCX, TXT, JPEG, PNG, or WEBP file (max 10 MB)</small></span>
             </div>
           )}
           {showHeader ? (
@@ -2548,7 +2844,7 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
                 ref={fileInputRef}
                 className="student-assignment-submit__file-input"
                 type="file"
-                accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+                accept=".pdf,.docx,.txt,.jpg,.jpeg,.png,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,image/jpeg,image/png,image/webp"
                 onChange={(event) => chooseAssignmentFile(event.currentTarget.files?.[0])}
               />
               <Icon name="file" size={32} />
@@ -2558,10 +2854,10 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
             </label>
           ) : (
             <label>
-              <span>Upload your work (PDF, DOCX, or TXT · max 10 MB)</span>
+              <span>Upload your work (PDF, DOCX, TXT, JPEG, PNG, or WEBP · max 10 MB)</span>
               <input
                 type="file"
-                accept=".pdf,.docx,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
+                accept=".pdf,.docx,.txt,.jpg,.jpeg,.png,.webp,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,image/jpeg,image/png,image/webp"
                 onChange={(event) => chooseAssignmentFile(event.currentTarget.files?.[0])}
               />
             </label>
@@ -2588,20 +2884,189 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
             type="submit"
             disabled={submitting || !assignment._id || (showHeader && !file)}
           >
-            {submitting ? 'Submitting…' : showHeader ? <>Submit assignment <Icon name="arrow" size={15} /></> : 'Submit assignment'}
+            {submitting ? 'Submitting…' : showHeader ? <>{latestRecord ? 'Resubmit Assignment' : 'Submit assignment'} <Icon name="arrow" size={15} /></> : latestRecord ? 'Resubmit Assignment' : 'Submit assignment'}
           </button>
         </form>
       )}
-      {showHeader && latestSubmission && (
-        <div className="student-assignment-submit__review">
+      {latestSubmission && (
+        <section className="student-assignment-submit__review" aria-label="Assignment evaluation">
           <strong>{getSubmissionStatusLabel(latestSubmission)}</strong>
-          {latestSubmission.reviewStatus === 'approved' && latestSubmission.marksObtained !== null && latestSubmission.marksObtained !== undefined && (
-            <span>Score: {latestSubmission.marksObtained} / {assignment.points ?? assignment.maximumMarks ?? '—'}</span>
+          <AssignmentAcademicBadge submission={latestSubmission} assignment={assignment} />
+          {latestSubmission.gradingError && <p>{latestSubmission.gradingError}</p>}
+          {(latestSubmission.gradingStatus === 'AI Graded' || latestSubmission.gradingStatus === 'Re-evaluation Requested'
+            || latestSubmission.gradingStatus === 'Human Review' || latestSubmission.gradingStatus === 'Final Result')
+            && latestSubmission.aiEvaluation && (
+              <>
+                <span>AI marks: {latestSubmission.aiEvaluation.totalMarks} / {latestSubmission.aiEvaluation.maximumMarks}</span>
+                <div className="student-assignment-evaluation__criteria">
+                  <strong>Criterion breakdown</strong>
+                  {latestSubmission.aiEvaluation.criteria.map((criterion, index) => (
+                    <div key={`${criterion.name}-${index}`}>
+                      <strong>{criterion.name}: {criterion.marks} / {criterion.maximumMarks}</strong>
+                      <p>{criterion.feedback}</p>
+                    </div>
+                  ))}
+                </div>
+                {latestSubmission.aiEvaluation.strengths?.length > 0 && (
+                  <p><strong>Strengths:</strong> {latestSubmission.aiEvaluation.strengths.join(' · ')}</p>
+                )}
+                {latestSubmission.aiEvaluation.improvements?.length > 0 && (
+                  <p><strong>Areas to improve:</strong> {latestSubmission.aiEvaluation.improvements.join(' · ')}</p>
+                )}
+                <p><strong>AI feedback:</strong> {latestSubmission.aiEvaluation.overallFeedback}</p>
+              </>
+            )}
+          {latestSubmission.gradingStatus === 'Final Result' && (
+            <div className="student-assignment-evaluation__final">
+              <strong>Final human-reviewed result: {latestSubmission.finalMarks} / {latestSubmission.aiEvaluation?.maximumMarks ?? assignment.points}</strong>
+              <AssignmentAcademicBadge submission={latestSubmission} assignment={assignment} />
+              {latestSubmission.humanEvaluation?.criteria?.map((criterion, index) => (
+                <div key={`human-${criterion.name}-${index}`}>
+                  <strong>{criterion.name}: {criterion.marks} / {criterion.maximumMarks}</strong>
+                  <p>{criterion.feedback}</p>
+                </div>
+              ))}
+              {latestSubmission.finalFeedback && <p>{latestSubmission.finalFeedback}</p>}
+            </div>
           )}
-          {(latestSubmission.reviewComment || latestSubmission.feedback) && (
-            <p>{latestSubmission.reviewComment || latestSubmission.feedback}</p>
+          {!latestSubmission.gradingStatus && (
+            <>
+              {latestSubmission.marksObtained !== null && latestSubmission.marksObtained !== undefined
+                && <span>Score: {latestSubmission.marksObtained} / {assignment.points ?? assignment.maximumMarks ?? '—'}</span>}
+              {(latestSubmission.reviewComment || latestSubmission.feedback)
+                && <p>{latestSubmission.reviewComment || latestSubmission.feedback}</p>}
+            </>
           )}
-        </div>
+          {latestSubmission.attemptNumber && (
+            <p><strong>Attempt:</strong> {latestSubmission.attemptNumber} of 3</p>
+          )}
+          {latestSubmission.humanReviewRequest?.reasons?.length > 0 && (
+            <div className="student-assignment-evaluation__request-summary">
+              <strong>Human re-evaluation reason</strong>
+              <ul>{latestSubmission.humanReviewRequest.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+              {latestSubmission.humanReviewRequest.otherExplanation && (
+                <p><strong>Other explanation:</strong> {latestSubmission.humanReviewRequest.otherExplanation}</p>
+              )}
+              {latestSubmission.humanReviewRequest.comments && (
+                <p><strong>Additional comments:</strong> {latestSubmission.humanReviewRequest.comments}</p>
+              )}
+            </div>
+          )}
+          {!latestSubmission.humanReviewRequest?.reasons?.length && latestSubmission.humanReviewRequest?.reason && (
+            <p><strong>Re-evaluation reason:</strong> {latestSubmission.humanReviewRequest.reason}</p>
+          )}
+          {latestSubmission.gradingStatus === 'AI Graded' && (
+            <>
+              {!reviewFormOpen ? (
+                <button
+                  type="button"
+                  className="student-button"
+                  onClick={() => setReviewFormOpen(true)}
+                >
+                  Request Human Re-evaluation
+                </button>
+              ) : (
+                <form className="student-assignment-evaluation__request" onSubmit={requestHumanReview}>
+                  <label className="student-assignment-evaluation__text-field">
+                    Reason for requesting human review
+                    <select
+                      required
+                      value={selectedReviewReason}
+                      onChange={(event) => {
+                        const reason = event.target.value
+                        setSelectedReviewReason(reason)
+                        if (reason !== HUMAN_REVIEW_OTHER_REASON) setOtherReviewExplanation('')
+                      }}
+                    >
+                      <option value="" disabled>Select a reason</option>
+                      {HUMAN_REVIEW_REASON_OPTIONS.map((reason) => (
+                        <option key={reason} value={reason}>{reason}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {selectedReviewReason === HUMAN_REVIEW_OTHER_REASON && (
+                    <label className="student-assignment-evaluation__text-field">
+                      Please explain your reason
+                      <textarea
+                        rows="3"
+                        maxLength="2000"
+                        required
+                        value={otherReviewExplanation}
+                        onChange={(event) => setOtherReviewExplanation(event.target.value)}
+                      />
+                    </label>
+                  )}
+                  <label className="student-assignment-evaluation__text-field">
+                    Additional comments (optional)
+                    <textarea
+                      rows="3"
+                      maxLength="2000"
+                      value={reviewComments}
+                      onChange={(event) => setReviewComments(event.target.value)}
+                    />
+                  </label>
+                  <div className="student-assignment-evaluation__request-actions">
+                    <button
+                      type="submit"
+                      className="student-button"
+                      disabled={reviewRequesting || !selectedReviewReason
+                        || (selectedReviewReason === HUMAN_REVIEW_OTHER_REASON && !otherReviewExplanation.trim())}
+                    >
+                      {reviewRequesting ? 'Requesting…' : 'Submit Human Review Request'}
+                    </button>
+                    <button
+                      type="button"
+                      className="student-button student-assignment-evaluation__request-cancel"
+                      disabled={reviewRequesting}
+                      onClick={() => {
+                        setReviewFormOpen(false)
+                        setSelectedReviewReason('')
+                        setOtherReviewExplanation('')
+                        setReviewComments('')
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+            </>
+          )}
+        </section>
+      )}
+      {assignmentSubmissions.length > 1 && (
+        <details className="student-assignment-attempt-history">
+          <summary>Previous attempt history ({assignmentSubmissions.length})</summary>
+          {[...assignmentSubmissions]
+            .sort((left, right) => new Date(right.submittedAt || 0).getTime() - new Date(left.submittedAt || 0).getTime())
+            .map((attempt) => {
+              const evaluation = attempt.humanEvaluation || attempt.aiEvaluation
+              const marks = attempt.finalMarks ?? attempt.marksObtained ?? attempt.aiEvaluation?.totalMarks
+              const maximumMarks = attempt.aiEvaluation?.maximumMarks ?? evaluation?.maximumMarks ?? assignment.points
+              return (
+                <article key={attempt._id} className="student-assignment-attempt-history__item">
+                  <strong>Attempt {attempt.attemptNumber || '—'} · {marks === undefined ? 'No marks' : `${marks} / ${maximumMarks}`}</strong>
+                  <span>{attempt.academicStatus || attempt.gradingStatus || 'Submitted'}</span>
+                  {attempt.aiEvaluation?.overallFeedback && <p><strong>AI feedback:</strong> {attempt.aiEvaluation.overallFeedback}</p>}
+                  {attempt.aiEvaluation?.criteria?.length > 0 && (
+                    <ul>
+                      {attempt.aiEvaluation.criteria.map((criterion, index) => (
+                        <li key={`${attempt._id}-${criterion.name}-${index}`}>
+                          <strong>{criterion.name}: {criterion.marks} / {criterion.maximumMarks}</strong>
+                          {criterion.feedback && <span> — {criterion.feedback}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {attempt.finalFeedback && <p><strong>Human feedback:</strong> {attempt.finalFeedback}</p>}
+                  {attempt.gradingError && <p>{attempt.gradingError}</p>}
+                  {attempt.humanReviewRequest?.reasons?.length > 0 && (
+                    <p><strong>Human review requested:</strong> {attempt.humanReviewRequest.reasons.join(' · ')}</p>
+                  )}
+                </article>
+              )
+            })}
+        </details>
       )}
       {downloadableSubmissions.length > 0 && (
         <div className="student-assignment-submissions">
@@ -2653,11 +3118,19 @@ function StudentAssignmentPanel({ courseId, enrollmentId, assignment, submission
 function StudentAssignmentDetail({ entry, onClose, onLogout, onSubmitted, onLearningDataChanged }) {
   const { assignment, submission, status } = entry
   const isRejected = submission?.reviewStatus === 'rejected'
-  const feedback = submission?.reviewComment || submission?.feedback
+  const feedback = submission?.finalFeedback || submission?.aiEvaluation?.overallFeedback || submission?.reviewComment || submission?.feedback
   const hasScore = submission?.marksObtained !== null
     && submission?.marksObtained !== undefined
     && Number.isFinite(Number(submission.marksObtained))
   const maximumMarks = assignment.points ?? assignment.maximumMarks
+  const academicResult = getAssignmentAcademicResult(submission, assignment)
+  const reviewTone = academicResult?.status === 'Failed'
+    ? 'failed'
+    : academicResult?.status === 'Passed'
+      ? 'passed'
+      : submission?.gradingStatus
+        ? 'evaluated'
+        : isRejected ? 'rejected' : 'submitted'
 
   return (
     <div className="student-assignment-dialog" role="presentation" onMouseDown={(event) => {
@@ -2672,24 +3145,24 @@ function StudentAssignmentDetail({ entry, onClose, onLogout, onSubmitted, onLear
           <button type="button" className="student-assignment-dialog__close" onClick={onClose} aria-label="Close assignment details">×</button>
         </header>
         {submission && (
-          <div className={`student-assignment-dialog__review is-${isRejected ? 'rejected' : status}`}>
-            <strong>{isRejected ? 'Rejected — resubmission required' : status === 'graded' ? 'Approved' : 'Awaiting Admin Review'}</strong>
-            {hasScore && status === 'graded' && (
-              <span>Score: {submission.marksObtained}{maximumMarks !== undefined ? ` / ${maximumMarks}` : ''}</span>
+          <div className={`student-assignment-dialog__review is-${reviewTone}`}>
+            <strong>{isRejected ? 'Rejected — resubmission required' : getAssignmentStatusLabel(submission, status)}</strong>
+            <AssignmentAcademicBadge submission={submission} assignment={assignment} />
+            {hasScore && status === 'graded' && !submission.aiEvaluation && (
+              <span>Score: {submission.finalMarks ?? submission.marksObtained}{maximumMarks !== undefined ? ` / ${maximumMarks}` : ''}</span>
             )}
-            {feedback && <p>{feedback}</p>}
+            {feedback && !submission.aiEvaluation && <p>{feedback}</p>}
           </div>
         )}
         <StudentAssignmentPanel
           courseId={entry.courseId}
           enrollmentId={entry.enrollmentId}
           assignment={assignment}
-          submissions={submission ? [submission] : []}
+          submissions={entry.submissionHistory || (submission ? [submission] : [])}
           onSubmitted={onSubmitted}
           onLearningDataChanged={onLearningDataChanged}
           onLogout={onLogout}
           showHeader={false}
-          canSubmit={status === 'pending'}
         />
       </section>
     </div>
@@ -3759,6 +4232,9 @@ function StudentCourseLearning({
     String(attempt.quizId) === String(activeContentItem.quiz?._id)
     && attempt.status === 'started'
   ))
+  const hasPendingAssignmentGrading = assignmentSubmissions.some((submission) => (
+    ['Submitted', 'AI Grading'].includes(submission.gradingStatus)
+  ))
 
   useEffect(() => {
     setAssignmentSubmissions(enrollment.assignmentSubmissions || [])
@@ -3897,14 +4373,14 @@ function StudentCourseLearning({
     const handleFocus = () => { void refreshAssignmentStatuses() }
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') void refreshAssignmentStatuses()
-    }, 30000)
+    }, hasPendingAssignmentGrading ? 3000 : 30000)
     window.addEventListener('focus', handleFocus)
     return () => {
       window.clearInterval(intervalId)
       window.removeEventListener('focus', handleFocus)
       controller.abort()
     }
-  }, [course?._id, enrollment?._id, onLogout])
+  }, [course?._id, enrollment?._id, hasPendingAssignmentGrading, onLogout])
 
   async function handleDownloadResource(e, resource, displayTitle) {
     e.preventDefault()
@@ -4487,28 +4963,24 @@ function StudentCourseLearning({
   function getAssignmentReviewStatus(assignment) {
     const submission = getLatestAssignmentSubmission(assignment?._id)
     if (!submission) return 'not-submitted'
+    const academicResult = getAssignmentAcademicResult(submission, assignment)
+    if (academicResult) return academicResult.status.toLowerCase()
+    if (submission.gradingStatus) {
+      if (['AI Graded', 'Final Result'].includes(submission.gradingStatus)) return 'submitted'
+      return 'pending'
+    }
     if (['approved', 'rejected', 'pending'].includes(submission.reviewStatus)) {
-      return submission.reviewStatus
+      return submission.reviewStatus === 'approved' ? 'submitted' : submission.reviewStatus
     }
-    const requirement = courseCertificate?.pendingRequirements?.find((entry) => (
-      entry.type === 'assignment' && String(entry.id) === String(assignment?._id)
-    ))
-    if (requirement?.status === 'resubmit') return 'rejected'
-    if (requirement) return 'pending'
-    if (
-      assignment?.requiredForCertificate !== false
-      && Array.isArray(courseCertificate?.pendingRequirements)
-      && hasCurrentCourseCertificate
-    ) {
-      return 'approved'
-    }
-    return 'pending'
+    return 'submitted'
   }
 
   function getAssignmentSidebarLabel(status) {
-    if (status === 'approved') return 'Completed'
-    if (status === 'pending') return 'Awaiting Admin Review'
+    if (status === 'passed') return 'Passed'
+    if (status === 'failed') return 'Failed'
+    if (status === 'pending') return 'AI Grading'
     if (status === 'rejected') return 'Rejected'
+    if (status === 'submitted') return 'Submitted'
     return 'Assignment'
   }
 
@@ -5103,6 +5575,15 @@ function StudentCourseLearning({
     )
   }
 
+  function continueLearning() {
+    if (activeContentIndex >= 0 && activeContentIndex < allContentItems.length - 1) {
+      moveContent(1)
+      return
+    }
+    setActiveContentItemId('')
+    setDetailsTab('overview')
+  }
+
   return (
     <div className="student-course-learning">
       {progressError && !progressError.toLowerCase().includes('failed to fetch') && (
@@ -5136,12 +5617,13 @@ function StudentCourseLearning({
                       const assignmentReviewStatus = item.type === 'assignment'
                         ? getAssignmentReviewStatus(item)
                         : ''
-                      const assignmentApproved = assignmentReviewStatus === 'approved'
+                      const assignmentPassed = assignmentReviewStatus === 'passed'
                       const assignmentAwaitingReview = assignmentReviewStatus === 'pending'
                       const assignmentRejected = assignmentReviewStatus === 'rejected'
+                      const assignmentFailed = assignmentReviewStatus === 'failed'
                       const isCompleted = (item.type === 'video-lesson' && completedLessonIds.has(String(item._id)))
                         || quizPassed
-                        || assignmentApproved
+                        || assignmentPassed
                       const isLocked = !isCourseItemAccessible(item)
                       const quizAttemptCount = item.quiz?._id
                         ? quizAttempts.filter((attempt) => String(attempt.quizId) === String(item.quiz._id)).length
@@ -5160,17 +5642,18 @@ function StudentCourseLearning({
                         isCompleted && 'is-complete',
                         assignmentAwaitingReview && 'is-awaiting-review',
                         assignmentRejected && 'is-rejected',
+                        assignmentFailed && 'is-failed',
                       ].filter(Boolean).join(' ')
                       const statusClassName = assignmentAwaitingReview
                         ? 'is-awaiting-review'
-                        : assignmentRejected ? 'is-rejected' : ''
+                        : assignmentRejected || assignmentFailed ? 'is-failed' : ''
                       const itemIcon = isLocked
                         ? 'lock'
                         : isCompleted
                         ? 'check'
                         : assignmentAwaitingReview
                           ? 'clock'
-                          : assignmentRejected
+                          : assignmentRejected || assignmentFailed
                             ? 'circleX'
                             : item.type === 'assignment' || item.type === 'quiz'
                               ? 'clipboardCheck'
@@ -5186,7 +5669,9 @@ function StudentCourseLearning({
                             onClick={() => selectContentItem(item)}
                           >
                             <span className={itemIconClassName}>
-                              <Icon name={itemIcon} size={15} />
+                              {assignmentFailed
+                                ? <span className="student-course-learning__failure-mark" aria-hidden="true">!</span>
+                                : <Icon name={itemIcon} size={15} />}
                             </span>
                             <span className="student-course-learning__item-copy"><strong>{item.title}</strong><small className={statusClassName}>{status}</small></span>
                             {isSelected && <span className="student-course-learning__play">▶</span>}
@@ -5206,20 +5691,22 @@ function StudentCourseLearning({
                   const assignmentReviewStatus = item.type === 'assignment'
                     ? getAssignmentReviewStatus(item)
                     : ''
-                  const assignmentApproved = assignmentReviewStatus === 'approved'
+                  const assignmentPassed = assignmentReviewStatus === 'passed'
                   const assignmentAwaitingReview = assignmentReviewStatus === 'pending'
                   const assignmentRejected = assignmentReviewStatus === 'rejected'
-                  const isCompleted = quizPassed || assignmentApproved
+                  const assignmentFailed = assignmentReviewStatus === 'failed'
+                  const isCompleted = quizPassed || assignmentPassed
                   const isLocked = !isCourseItemAccessible(item)
                   const itemIconClassName = [
                     'student-course-learning__item-icon',
                     isCompleted && 'is-complete',
                     assignmentAwaitingReview && 'is-awaiting-review',
                     assignmentRejected && 'is-rejected',
+                    assignmentFailed && 'is-failed',
                   ].filter(Boolean).join(' ')
                   const statusClassName = assignmentAwaitingReview
                     ? 'is-awaiting-review'
-                    : assignmentRejected ? 'is-rejected' : ''
+                    : assignmentRejected || assignmentFailed ? 'is-failed' : ''
                   return (
                     <li key={item._learningKey}>
                       <button
@@ -5230,10 +5717,14 @@ function StudentCourseLearning({
                         onClick={() => selectContentItem(item)}
                       >
                         <span className={itemIconClassName}>
-                          <Icon
-                            name={isLocked ? 'lock' : isCompleted ? 'check' : assignmentAwaitingReview ? 'clock' : assignmentRejected ? 'circleX' : 'clipboardCheck'}
-                            size={15}
-                          />
+                          {isLocked
+                            ? <Icon name="lock" size={15} />
+                            : assignmentFailed
+                            ? <span className="student-course-learning__failure-mark" aria-hidden="true">!</span>
+                            : <Icon
+                                name={isCompleted ? 'check' : assignmentAwaitingReview ? 'clock' : assignmentRejected ? 'circleX' : 'clipboardCheck'}
+                                size={15}
+                              />}
                         </span>
                         <span className="student-course-learning__item-copy">
                           <strong>{item.title}</strong>
@@ -5741,8 +6232,9 @@ function StudentCourseLearning({
                       onSubmitted={addAssignmentSubmission}
                       onLearningDataChanged={onLearningDataChanged}
                       onLogout={onLogout}
+                      onContinueLearning={continueLearning}
                       showHeader
-                      canSubmit={['not-submitted', 'rejected'].includes(getAssignmentReviewStatus(activeContentItem))}
+                      canSubmit={getAssignmentReviewStatus(activeContentItem) !== 'passed'}
                     />
                   ) : activeContentItem?.type === 'note' ? (
                     <StudentNotePanel item={activeContentItem} />

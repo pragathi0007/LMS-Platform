@@ -7,6 +7,7 @@ import QuizAttempt from '../models/QuizAttempt.js'
 import { authenticate, requireRoles } from '../middleware/auth.js'
 import { getCourseActivities } from '../utils/certificates.js'
 import { createStudentNotification } from '../utils/student-notifications.js'
+import { getAssignmentAcademicResult, isAssignmentPassed } from '../utils/assignment-result.js'
 
 const router = Router()
 
@@ -76,7 +77,7 @@ async function createDailyCourseReminders(req) {
       userId: req.auth.id,
       enrollmentId: { $in: enrollmentIds },
     })
-      .select('enrollmentId assignmentId reviewStatus submittedAt')
+      .select('enrollmentId assignmentId reviewStatus submittedAt gradingStatus academicStatus scorePercentage marksObtained finalMarks aiEvaluation humanEvaluation')
       .sort({ submittedAt: -1, _id: -1 })
       .lean(),
   ])
@@ -104,14 +105,19 @@ async function createDailyCourseReminders(req) {
         activity,
         submission: submissionByAssignment.get(`${enrollment._id}:${activity.id}`),
       }))
-      .filter(({ submission }) => submission?.reviewStatus !== 'approved')
+      .filter(({ activity, submission }) => !isAssignmentPassed(submission, activity.maximumMarks))
 
     if (!pendingLessons.length && !pendingQuizzes.length && !pendingAssignments.length) continue
 
     const assignmentsToSubmit = pendingAssignments.filter(({ submission }) => !submission)
     const assignmentsToResubmit = pendingAssignments.filter(({ submission }) => submission?.reviewStatus === 'rejected')
-    const assignmentsAwaitingReview = pendingAssignments.filter(({ submission }) => (
-      submission && submission.reviewStatus !== 'rejected'
+    const assignmentsAwaitingReview = pendingAssignments.filter(({ activity, submission }) => (
+      submission
+      && submission.reviewStatus !== 'rejected'
+      && getAssignmentAcademicResult(submission, activity.maximumMarks)?.academicStatus !== 'Failed'
+    ))
+    const assignmentsBelowPassing = pendingAssignments.filter(({ activity, submission }) => (
+      getAssignmentAcademicResult(submission, activity.maximumMarks)?.academicStatus === 'Failed'
     ))
     const pendingParts = []
     if (pendingLessons.length) pendingParts.push(formatActivityCount(pendingLessons.length, 'lesson'))
@@ -124,6 +130,9 @@ async function createDailyCourseReminders(req) {
     }
     if (assignmentsAwaitingReview.length) {
       pendingParts.push(`${formatActivityCount(assignmentsAwaitingReview.length, 'assignment')} awaiting review`)
+    }
+    if (assignmentsBelowPassing.length) {
+      pendingParts.push(`${formatActivityCount(assignmentsBelowPassing.length, 'assignment')} below the passing score`)
     }
 
     const pendingAssignmentIds = new Set(pendingAssignments.map(({ activity }) => activity.id))

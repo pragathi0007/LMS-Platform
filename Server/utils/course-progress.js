@@ -3,6 +3,7 @@ import Course from '../models/Course.js'
 import Enrollment from '../models/Enrollment.js'
 import QuizAttempt from '../models/QuizAttempt.js'
 import { normalizeLessons, normalizeArray } from './course-validation.js'
+import { isAssignmentPassed } from './assignment-result.js'
 
 function isRequired(activity, nestedActivity) {
   return activity?.requiredForCertificate !== false
@@ -19,7 +20,14 @@ function getCourseProgressActivities(course, { includeOptional = false } = {}) {
     const key = `${type}:${id}`
     if (seen.has(key)) return
     seen.add(key)
-    activities[type === 'quiz' ? 'quizzes' : `${type}s`].push({ id })
+    const activityRecord = { id }
+    if (type === 'assignment') {
+      const maximumMarks = Number(nestedActivity?.points ?? activity?.points)
+      if (Number.isFinite(maximumMarks) && maximumMarks > 0) {
+        activityRecord.maximumMarks = maximumMarks
+      }
+    }
+    activities[type === 'quiz' ? 'quizzes' : `${type}s`].push(activityRecord)
   }
 
   for (const module of normalizeArray(course?.modules)) {
@@ -36,7 +44,7 @@ function getCourseProgressActivities(course, { includeOptional = false } = {}) {
     }
 
     for (const assignment of contentItems.filter((item) => item.type === 'assignment')) {
-      add('assignment', assignment)
+      add('assignment', assignment, assignment, assignment.assignment)
     }
   }
   for (const quiz of course?.quizzes || []) add('quiz', quiz)
@@ -166,8 +174,8 @@ export function calculateCourseProgress({
 
   const completedVideos = activities.videos.filter(({ id }) => completedVideoIds.has(id)).length
   const completedQuizzes = activities.quizzes.filter(({ id }) => passedQuizIds.has(id)).length
-  const completedAssignments = activities.assignments.filter(({ id }) => (
-    latestSubmissions.get(id)?.reviewStatus === 'approved'
+  const completedAssignments = activities.assignments.filter(({ id, maximumMarks }) => (
+    isAssignmentPassed(latestSubmissions.get(id), maximumMarks)
   )).length
   const totalActivities = activities.videos.length + activities.quizzes.length + activities.assignments.length
   const completedActivities = completedVideos + completedQuizzes + completedAssignments
@@ -291,7 +299,8 @@ export async function recalculateEnrollmentCourseProgress({ enrollment, course }
         enrollmentId: enrollment._id,
         courseId: course._id,
         assignmentId: { $in: activities.assignments.map(({ id }) => id) },
-      }).select('assignmentId reviewStatus submittedAt').sort({ submittedAt: -1, _id: -1 }).lean()
+      }).select('assignmentId reviewStatus submittedAt gradingStatus academicStatus scorePercentage marksObtained finalMarks aiEvaluation humanEvaluation')
+        .sort({ submittedAt: -1, _id: -1 }).lean()
       : [],
   ])
   const progress = calculateCourseProgress({ course, enrollment, quizAttempts, assignmentSubmissions })
@@ -380,7 +389,8 @@ export async function recalculateEnrollmentsCourseProgress(enrollments, activity
           enrollmentId: { $in: enrollmentIds },
           courseId: { $in: courseIds },
           assignmentId: { $in: assignmentIds },
-        }).select('enrollmentId assignmentId reviewStatus submittedAt').sort({ submittedAt: -1, _id: -1 }).lean()
+        }).select('enrollmentId assignmentId reviewStatus submittedAt gradingStatus academicStatus scorePercentage marksObtained finalMarks aiEvaluation humanEvaluation')
+          .sort({ submittedAt: -1, _id: -1 }).lean()
         : [],
     ])
   const attemptsByEnrollmentId = new Map()

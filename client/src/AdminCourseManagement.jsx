@@ -144,6 +144,9 @@ function emptyCourse() {
     thumbnailPublicId: '',
     learningObjectives: [],
     prerequisites: [],
+    tags: [],
+    skills: [],
+    practicalBenefits: [],
     estimatedDurationMinutes: 0,
     generateCertificate: true,
     assignments: [],
@@ -219,6 +222,7 @@ function emptyContentItem(type) {
     ...(type === 'video-lesson' ? { attentionCheck: emptyAttentionCheck() } : {}),
     dueDate: '',
     points: type === 'assignment' ? 100 : 0,
+    ...(type === 'assignment' ? { rubric: [] } : {}),
   }
 }
 
@@ -268,6 +272,9 @@ function courseFromServer(course) {
     generateCertificate: course.generateCertificate !== false,
     learningObjectives: course.learningObjectives || [],
     prerequisites: course.prerequisites || [],
+    tags: course.tags || [],
+    skills: course.skills || [],
+    practicalBenefits: course.practicalBenefits || [],
     assignments: (course.assignments || []).map((assignment) => ({
       ...assignment,
       points: assignment.points ?? 100,
@@ -304,6 +311,7 @@ function courseFromServer(course) {
           ...item,
           _localId: item._id || localKey(),
           points: item.points ?? (item.type === 'assignment' ? 100 : 0),
+          ...(item.type === 'assignment' ? { rubric: (item.rubric || []).map((criterion) => ({ ...criterion })) } : {}),
           requiredForCertificate: item.requiredForCertificate !== false && item.quiz?.requiredForCertificate !== false,
           ...(item.type === 'video-lesson' ? {
             attentionCheck: attentionCheckDraft(item.attentionCheck),
@@ -337,6 +345,9 @@ function serializeCourse(course, status = course.status) {
     thumbnailPublicId: course.thumbnailPublicId,
     learningObjectives: course.learningObjectives,
     prerequisites: course.prerequisites,
+    tags: course.tags,
+    skills: course.skills,
+    practicalBenefits: course.practicalBenefits,
     estimatedDurationMinutes: Number(course.estimatedDurationMinutes) || 0,
     generateCertificate: course.generateCertificate !== false,
     assignments: (course.assignments || []).map((assignment) => ({
@@ -345,6 +356,11 @@ function serializeCourse(course, status = course.status) {
       description: assignment.description || '',
       dueDate: apiDateValue(assignment.dueDate),
       points: assignment.points === undefined ? 100 : Number(assignment.points) || 0,
+      rubric: (assignment.rubric || []).map((criterion) => ({
+        name: criterion.name,
+        description: criterion.description || '',
+        maximumMarks: Number(criterion.maximumMarks),
+      })),
       requiredForCertificate: assignment.requiredForCertificate !== false,
     })),
     quizzes: (course.quizzes || []).map((quiz) => ({
@@ -431,6 +447,13 @@ function serializeCourse(course, status = course.status) {
         })),
         dueDate: apiDateValue(item.dueDate),
         points: item.points === undefined ? (item.type === 'assignment' ? 100 : 0) : Number(item.points) || 0,
+        ...(item.type === 'assignment' ? {
+          rubric: (item.rubric || []).map((criterion) => ({
+            name: criterion.name,
+            description: criterion.description || '',
+            maximumMarks: Number(criterion.maximumMarks),
+          })),
+        } : {}),
         ...(item.type === 'video-lesson' ? {
           transcriptUrl: item.transcriptUrl || '',
           transcriptPublicId: item.transcriptPublicId || '',
@@ -1930,6 +1953,9 @@ export default function AdminCourseManagement({ onLogout }) {
             <label className="ac-field"><span>Estimated duration (minutes)</span><input type="number" min="0" max="100000" value={course.estimatedDurationMinutes} onChange={(event) => updateCourse('estimatedDurationMinutes', event.target.value)} /></label>
             <label className="ac-field"><span>Learning objectives <small>One per line</small></span><textarea rows="4" value={course.learningObjectives.join('\n')} onChange={(event) => updateCourse('learningObjectives', event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))} placeholder="Build responsive web interfaces\nUnderstand modern JavaScript" /></label>
             <label className="ac-field"><span>Prerequisites <small>One per line</small></span><textarea rows="3" value={course.prerequisites.join('\n')} onChange={(event) => updateCourse('prerequisites', event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))} placeholder="Basic computer skills" /></label>
+            <label className="ac-field"><span>Tags <small>One per line</small></span><textarea rows="3" value={course.tags.join('\n')} onChange={(event) => updateCourse('tags', event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))} placeholder="data analysis\nartificial intelligence" /></label>
+            <label className="ac-field"><span>Skills students will gain <small>One per line</small></span><textarea rows="3" value={course.skills.join('\n')} onChange={(event) => updateCourse('skills', event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))} placeholder="Model evaluation\nData visualization" /></label>
+            <label className="ac-field"><span>Practical benefits <small>One per line</small></span><textarea rows="3" value={course.practicalBenefits.join('\n')} onChange={(event) => updateCourse('practicalBenefits', event.target.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))} placeholder="Build and evaluate a practical project" /></label>
           </div>
         </div>
         {error && <p className="ac-inline-error" role="alert">{error}</p>}
@@ -2158,6 +2184,19 @@ export default function AdminCourseManagement({ onLogout }) {
                       {contentDraft.type === 'assignment' && <>
                         <label className="ac-field"><span>Instructions</span><textarea rows="4" maxLength="10000" value={contentDraft.description} onChange={(event) => updateDraft('description', event.target.value)} /></label>
                         <div className="ac-form-columns"><label className="ac-field"><span>Points</span><input type="number" min="0" max="100000" value={contentDraft.points} onChange={(event) => updateDraft('points', event.target.value)} /></label></div>
+                        <section className="ac-ai-quiz" aria-label="Assignment marking rubric">
+                          <h5>Marking rubric (optional)</h5>
+                          <p className="ac-manual-quiz-help">Add criteria and maximum marks. The criterion marks must total the assignment points.</p>
+                          {(contentDraft.rubric || []).map((criterion, criterionIndex) => (
+                            <div className="ac-quiz-question" key={`rubric-${criterionIndex}`}>
+                              <label className="ac-field"><span>Criterion</span><input maxLength="120" value={criterion.name} onChange={(event) => updateDraft('rubric', contentDraft.rubric.map((entry, index) => index === criterionIndex ? { ...entry, name: event.target.value } : entry))} /></label>
+                              <label className="ac-field"><span>Maximum marks</span><input type="number" min="0.01" max={contentDraft.points} step="any" value={criterion.maximumMarks} onChange={(event) => updateDraft('rubric', contentDraft.rubric.map((entry, index) => index === criterionIndex ? { ...entry, maximumMarks: event.target.value } : entry))} /></label>
+                              <label className="ac-field"><span>Criterion guidance</span><textarea rows="2" maxLength="1000" value={criterion.description || ''} onChange={(event) => updateDraft('rubric', contentDraft.rubric.map((entry, index) => index === criterionIndex ? { ...entry, description: event.target.value } : entry))} /></label>
+                              <button type="button" className="ac-text-button ac-text-button--danger" onClick={() => updateDraft('rubric', contentDraft.rubric.filter((_, index) => index !== criterionIndex))}>Remove criterion</button>
+                            </div>
+                          ))}
+                          <button type="button" className="ac-button ac-button--outline" disabled={(contentDraft.rubric || []).length >= 20} onClick={() => updateDraft('rubric', [...(contentDraft.rubric || []), { name: '', description: '', maximumMarks: '' }])}>+ Add rubric criterion</button>
+                        </section>
                       </>}
                       {contentDraft.type === 'note' && <>
                         <label className="ac-field"><span>Notes</span><textarea rows="5" maxLength="20000" value={contentDraft.content} onChange={(event) => updateDraft('content', event.target.value)} placeholder="Write the lesson notes here." /></label>

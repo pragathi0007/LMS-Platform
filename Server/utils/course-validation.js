@@ -29,6 +29,44 @@ function normalizeTextList(value, label, maxItems = 30, maxLength = 500) {
   return { value: value.map((entry) => entry.trim()).filter(Boolean) }
 }
 
+function normalizeAssignmentRubric(rubric, maximumMarks, label) {
+  if (rubric === undefined || rubric === null || (Array.isArray(rubric) && rubric.length === 0)) {
+    return { value: [] }
+  }
+  if (!Array.isArray(rubric) || rubric.length > 20 || !Number.isFinite(Number(maximumMarks))) {
+    return { error: `Check the marking rubric for ${label}.` }
+  }
+
+  const names = new Set()
+  let totalMarks = 0
+  const value = []
+  for (const criterion of rubric) {
+    if (
+      !criterion || typeof criterion !== 'object' || Array.isArray(criterion) ||
+      typeof criterion.name !== 'string' || !criterion.name.trim() || criterion.name.trim().length > 120 ||
+      (criterion.description !== undefined && (
+        typeof criterion.description !== 'string' || criterion.description.length > 1000
+      )) ||
+      !Number.isFinite(Number(criterion.maximumMarks)) ||
+      Number(criterion.maximumMarks) <= 0 ||
+      Number(criterion.maximumMarks) > Number(maximumMarks)
+    ) return { error: `Check the marking rubric for ${label}.` }
+    const name = criterion.name.trim()
+    if (names.has(name.toLocaleLowerCase())) return { error: `Rubric criteria must have unique names for ${label}.` }
+    names.add(name.toLocaleLowerCase())
+    totalMarks += Number(criterion.maximumMarks)
+    value.push({
+      name,
+      description: criterion.description?.trim() || '',
+      maximumMarks: Number(criterion.maximumMarks),
+    })
+  }
+  if (Math.abs(totalMarks - Number(maximumMarks)) > 1e-6) {
+    return { error: `The marking rubric for ${label} must add up to its maximum marks.` }
+  }
+  return { value }
+}
+
 function normalizeModuleQuiz(quiz, moduleIndex) {
   if (quiz === undefined || quiz === null) return { value: undefined }
   if (
@@ -325,6 +363,9 @@ export function normalizeCourseDetails(input) {
     thumbnailPublicId = '',
     learningObjectives,
     prerequisites,
+    tags,
+    skills,
+    practicalBenefits,
     estimatedDurationMinutes = 0,
     generateCertificate = true,
     status = 'draft',
@@ -349,6 +390,12 @@ export function normalizeCourseDetails(input) {
   if (objectives.error) return objectives
   const required = normalizeTextList(prerequisites, 'prerequisites', 30, 500)
   if (required.error) return required
+  const normalizedTags = normalizeTextList(tags, 'tags', 30, 500)
+  if (normalizedTags.error) return normalizedTags
+  const normalizedSkills = normalizeTextList(skills, 'skills', 30, 500)
+  if (normalizedSkills.error) return normalizedSkills
+  const normalizedBenefits = normalizeTextList(practicalBenefits, 'practical benefits', 30, 500)
+  if (normalizedBenefits.error) return normalizedBenefits
 
   const normalizedModules = []
   for (const [moduleIndex, module] of modules.entries()) {
@@ -461,9 +508,15 @@ export function normalizeCourseDetails(input) {
           (resource.bytes !== undefined && (!Number.isSafeInteger(Number(resource.bytes)) || Number(resource.bytes) < 0)) ||
           !['raw', 'image', 'video'].includes(resource.resourceType || 'raw')) ||
         (item.dueDate !== undefined && item.dueDate !== '' && (typeof item.dueDate !== 'string' || Number.isNaN(Date.parse(item.dueDate)))) ||
-        (item.points !== undefined && (!Number.isFinite(Number(item.points)) || Number(item.points) < 0))) {
+        (item.points !== undefined && (!Number.isFinite(Number(item.points)) || Number(item.points) < 0)) ||
+        (item.rubric !== undefined && item.type !== 'assignment')) {
         return { error: `Check content item ${itemIndex + 1} in module ${moduleIndex + 1}.` }
       }
+      const points = item.points === undefined ? (item.type === 'assignment' ? 100 : 0) : Number(item.points)
+      const rubric = item.type === 'assignment'
+        ? normalizeAssignmentRubric(item.rubric, points, `content item ${itemIndex + 1} in module ${moduleIndex + 1}`)
+        : { value: [] }
+      if (rubric.error) return rubric
       const itemQuiz = item.type === 'quiz' ? normalizeModuleQuiz(item.quiz, moduleIndex) : { value: undefined }
       if (itemQuiz.error || (item.type === 'quiz' && !itemQuiz.value)) return itemQuiz.error ? itemQuiz : { error: `Check the quiz for content item ${itemIndex + 1} in module ${moduleIndex + 1}.` }
       const attentionCheck = item.type === 'video-lesson'
@@ -503,7 +556,8 @@ export function normalizeCourseDetails(input) {
           bytes: resource.bytes === undefined ? undefined : Number(resource.bytes),
         })),
         dueDate: item.dueDate || undefined,
-        points: item.points === undefined ? (item.type === 'assignment' ? 100 : 0) : Number(item.points),
+        points,
+        ...(item.type === 'assignment' ? { rubric: rubric.value } : {}),
         ...(attentionCheck.value ? { attentionCheck: attentionCheck.value } : {}),
         ...(itemQuiz.value ? { quiz: itemQuiz.value } : {}),
         order: itemIndex,
@@ -531,7 +585,10 @@ export function normalizeCourseDetails(input) {
       (assignment.points !== undefined && (!Number.isFinite(Number(assignment.points)) || Number(assignment.points) < 0))) {
       return { error: `Check assignment ${index + 1}.` }
     }
-    normalizedAssignments.push({ ...(assignment._id ? { _id: normalizedDocumentId(assignment._id) } : {}), title: assignment.title.trim(), description: assignment.description?.trim() || '', dueDate: assignment.dueDate || undefined, points: assignment.points === undefined ? 100 : Number(assignment.points), requiredForCertificate: assignment.requiredForCertificate !== false })
+    const points = assignment.points === undefined ? 100 : Number(assignment.points)
+    const rubric = normalizeAssignmentRubric(assignment.rubric, points, `assignment ${index + 1}`)
+    if (rubric.error) return rubric
+    normalizedAssignments.push({ ...(assignment._id ? { _id: normalizedDocumentId(assignment._id) } : {}), title: assignment.title.trim(), description: assignment.description?.trim() || '', dueDate: assignment.dueDate || undefined, points, rubric: rubric.value, requiredForCertificate: assignment.requiredForCertificate !== false })
   }
 
   const normalizedQuizzes = []
@@ -575,6 +632,9 @@ export function normalizeCourseDetails(input) {
       thumbnailPublicId: thumbnailPublicId.trim(),
       learningObjectives: objectives.value,
       prerequisites: required.value,
+      tags: normalizedTags.value,
+      skills: normalizedSkills.value,
+      practicalBenefits: normalizedBenefits.value,
       estimatedDurationMinutes: Number(estimatedDurationMinutes),
       generateCertificate,
       status,

@@ -5,6 +5,7 @@ import AdminCourseManagement from './AdminCourseManagement.jsx'
 import { API_BASE_URL } from './api-base-url.js'
 import { isInvalidSessionResponse } from './auth-session.js'
 import IndependentStudentApprovals from './IndependentStudentApprovals.jsx'
+import AdminAssignmentReviews from './AdminAssignmentReviews.jsx'
 import AdminProgressReports from './AdminProgressReports.jsx'
 import AdminFeedback from './AdminFeedback.jsx'
 import AdminSupport from './AdminSupport.jsx'
@@ -536,7 +537,7 @@ function AdminDashboard({
   const [engagementRetry, setEngagementRetry] = useState(0)
   const [activeView, setActiveView] = useState(() => {
     const requestedView = new URLSearchParams(location.search).get('section')
-    if (['feedback', 'notifications'].includes(requestedView)) return requestedView
+    if (['feedback', 'notifications', 'reports'].includes(requestedView)) return requestedView
     if (location.pathname.startsWith('/admin/support')) return 'complaints'
     if (location.pathname.startsWith('/admin/profile')) return 'profile'
     return location.pathname.startsWith('/admin/settings')
@@ -802,7 +803,7 @@ function AdminDashboard({
       setActiveView('settings')
     } else if (location.pathname.startsWith('/admin/dashboard')) {
       const requestedView = new URLSearchParams(location.search).get('section')
-      if (['feedback', 'notifications'].includes(requestedView)) {
+      if (['feedback', 'notifications', 'reports'].includes(requestedView)) {
         setActiveView(requestedView)
       } else {
         setActiveView((current) => current === 'settings' ? 'overview' : current)
@@ -2072,6 +2073,10 @@ function AdminDashboard({
                         setNotificationOpen(false)
                         selectView('independent-approvals')
                       }}
+                      onOpenAssignmentReviews={() => {
+                        setNotificationOpen(false)
+                        selectView('reports')
+                      }}
                     />
                   </div>
                   <footer className="admin-notification-dropdown__footer">
@@ -2788,7 +2793,10 @@ function AdminDashboard({
                 : (
                   <section className="admin-panel admin-view-panel">
                     {activeView === 'reports'
-                      ? <AdminProgressReports onLogout={onLogout} />
+                      ? <>
+                        <AdminAssignmentReviews onLogout={onLogout} />
+                        <AdminProgressReports onLogout={onLogout} />
+                      </>
                       : activeView === 'notifications'
                         ? <NotificationFeed
                           role="main_admin"
@@ -2797,6 +2805,7 @@ function AdminDashboard({
                             setApprovalStudentIdToOpen(typeof studentId === 'string' ? studentId : '')
                             selectView('independent-approvals')
                           }}
+                          onOpenAssignmentReviews={() => selectView('reports')}
                         />
                         : <EmptyState title={`${viewTitles[activeView]} are not connected`}>This section will show live LMS data when its backend API is available.</EmptyState>}
                   </section>

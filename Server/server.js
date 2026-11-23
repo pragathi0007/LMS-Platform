@@ -3,10 +3,12 @@ import { pathToFileURL } from 'node:url'
 import cors from 'cors'
 import express from 'express'
 import { connectToDatabase } from './config/db.js'
+import AssignmentSubmission from './models/AssignmentSubmission.js'
 import cloudinary from './config/cloudinary.js'
 import authRouter from './routes/auth.js'
 import adminRouter from './routes/admin.js'
-import learningRouter from './routes/learning.js'
+import learningRouter, { processAssignmentGradingJob } from './routes/learning.js'
+import { startAssignmentGradingWorker } from './utils/assignment-grading-worker.js'
 import supportRouter from './routes/support.js'
 import feedbackRouter from './routes/feedback.js'
 import complaintsRouter from './routes/complaints.js'
@@ -152,6 +154,10 @@ async function startServer() {
   try {
     requireJwtSecret()
     await connectToDatabase()
+    startAssignmentGradingWorker({
+      submissionModel: AssignmentSubmission,
+      processSubmission: processAssignmentGradingJob,
+    })
     app.listen(config.port, async () => {
       await verifyCloudinaryConnection()
       console.log(`LMS backend listening on port ${config.port}.`)

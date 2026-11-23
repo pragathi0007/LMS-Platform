@@ -177,80 +177,7 @@ function CourseCertificateCard({ certificate, onView, onDownload }) {
   )
 }
 
-function SubmissionEvaluationForm({ submission, saving, onSave }) {
-  const [error, setError] = useState('')
-
-  async function handleSubmit(event) {
-    event.preventDefault()
-    setError('')
-    const formData = new FormData(event.currentTarget)
-    const marksObtained = Number(formData.get('marksObtained'))
-    const maximumMarks = Number(submission.maximumMarks)
-    if (!Number.isFinite(maximumMarks) || maximumMarks < 0) {
-      setError('A valid maximum mark is not available for this submission.')
-      return
-    }
-    if (!Number.isFinite(marksObtained) || marksObtained < 0 || marksObtained > maximumMarks) {
-      setError(`Enter marks from 0 to ${maximumMarks}.`)
-      return
-    }
-    try {
-      await onSave(submission, {
-        marksObtained,
-        feedback: String(formData.get('feedback') || ''),
-        correctness: String(formData.get('correctness') || ''),
-        evaluationStatus: String(formData.get('evaluationStatus') || 'evaluated'),
-      })
-    } catch (saveError) {
-      setError(saveError instanceof Error ? saveError.message : 'The evaluation could not be saved.')
-    }
-  }
-
-  return (
-    <form className="admin-progress-evaluation-form" onSubmit={handleSubmit}>
-      <h5>{submission.evaluationHistory?.length ? 'Update evaluation' : 'Evaluate submission'}</h5>
-      {submission.maximumMarks !== null && submission.maximumMarks !== undefined ? (
-        <label>
-          Marks obtained (maximum {submission.maximumMarks})
-          <input
-            type="number"
-            name="marksObtained"
-            min="0"
-            max={submission.maximumMarks}
-            step="any"
-            required
-            defaultValue={submission.marksObtained ?? ''}
-          />
-        </label>
-      ) : <p className="admin-progress-empty">Evaluation is unavailable because the maximum marks are not configured.</p>}
-      <label>
-        Correction result
-        <select name="correctness" defaultValue={submission.correctness || 'partially_correct'}>
-          <option value="correct">Correct</option>
-          <option value="partially_correct">Partially Correct</option>
-          <option value="incorrect">Incorrect</option>
-        </select>
-      </label>
-      <label>
-        Evaluation status
-        <select name="evaluationStatus" defaultValue={submission.evaluationStatus === 're_evaluation_required' ? 're_evaluation_required' : 'evaluated'}>
-          <option value="evaluated">Evaluated</option>
-          <option value="re_evaluation_required">Re-evaluation Required</option>
-        </select>
-      </label>
-      <label>
-        Correction comments and feedback
-        <textarea name="feedback" rows="3" maxLength="5000" defaultValue={submission.feedback || ''} />
-      </label>
-      {error && <p className="admin-progress-error" role="alert">{error}</p>}
-      <button type="submit" className="admin-button admin-button--primary" disabled={saving || submission.maximumMarks == null}>
-        {saving ? 'Saving…' : 'Save evaluation'}
-      </button>
-    </form>
-  )
-}
-
-function AssignmentSubmissionCard({ submission, saving, onSaveEvaluation, onOpenFile }) {
+function AssignmentSubmissionCard({ submission, onOpenFile }) {
   const supportsInlinePreview = ['application/pdf', 'text/plain'].includes(submission.contentType)
   return (
     <article className="admin-progress-submission">
@@ -281,9 +208,85 @@ function AssignmentSubmissionCard({ submission, saving, onSaveEvaluation, onOpen
       )}
       <div className="admin-progress-submission__result">
         <span>Marks: <strong>{formatMarks(submission.marksObtained, submission.maximumMarks)}</strong></span>
+        {['Passed', 'Failed'].includes(submission.academicStatus) && (
+          <span className={`admin-progress-academic-result is-${submission.academicStatus.toLowerCase()}`}>
+            <span aria-hidden="true">{submission.academicStatus === 'Passed' ? '✓' : '!'}</span>
+            Academic result: <strong>{submission.academicStatus}</strong>
+          </span>
+        )}
         {submission.correctness && <span>Result: <strong>{submission.correctness.replace(/_/g, ' ')}</strong></span>}
         {submission.feedback && <p><strong>Feedback:</strong> {submission.feedback}</p>}
       </div>
+      {submission.gradingStatus && (
+        <p className="admin-progress-empty">
+          AI evaluation status: {submission.gradingStatus}.
+          {submission.humanReviewRequest?.reason
+            ? ` Student’s reason for human re-evaluation: ${submission.humanReviewRequest.reason}`
+            : submission.aiEvaluation
+              ? ' Human evaluation is available only in the student-requested review queue.'
+              : ' No AI marks are available; retry AI grading from the student assignment page.'}
+        </p>
+      )}
+      {submission.attemptState && (
+        <div className="admin-progress-attempt-state">
+          <strong>Attempt {submission.attemptNumber || submission.attemptState.currentAttemptNumber || '—'} of {submission.attemptState.maxAttempts || 3}</strong>
+          <span>Academic failures in the current 24-hour window: {submission.attemptState.failedAttempts}</span>
+          <span>Remaining attempts: {submission.attemptState.remainingAttempts}</span>
+          {submission.attemptState.lockoutUntil && (
+            <span>Submissions unlock: {formatDate(submission.attemptState.lockoutUntil)}</span>
+          )}
+        </div>
+      )}
+      {submission.humanReviewRequest && (
+        <div className="admin-progress-human-review-request">
+          <strong>Student-requested human re-evaluation</strong>
+          {submission.humanReviewRequest.reasons?.length > 0
+            ? <ul>{submission.humanReviewRequest.reasons.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+            : <p>{submission.humanReviewRequest.reason || 'No disagreement reason recorded.'}</p>}
+          {submission.humanReviewRequest.otherExplanation && (
+            <p><strong>Other explanation:</strong> {submission.humanReviewRequest.otherExplanation}</p>
+          )}
+          {submission.humanReviewRequest.comments && (
+            <p><strong>Additional comments:</strong> {submission.humanReviewRequest.comments}</p>
+          )}
+        </div>
+      )}
+      {submission.attemptHistory?.length > 0 && (
+        <details className="admin-progress-attempt-history">
+          <summary>Assignment attempt history ({submission.attemptHistory.length})</summary>
+          <ol>
+            {submission.attemptHistory.map((attempt, index) => {
+              const evaluation = attempt.humanEvaluation || attempt.aiEvaluation
+              const marks = attempt.finalMarks ?? attempt.marksObtained ?? attempt.aiEvaluation?.totalMarks
+              const maximumMarks = attempt.aiEvaluation?.maximumMarks ?? evaluation?.maximumMarks
+              return (
+                <li key={attempt.id || `${attempt.submittedAt}-${index}`}>
+                  <strong>Attempt {attempt.attemptNumber || '—'} · {formatMarks(marks, maximumMarks)}</strong>
+                  {['Passed', 'Failed'].includes(attempt.academicStatus) && (
+                    <span className={`admin-progress-academic-result is-${attempt.academicStatus.toLowerCase()}`}>
+                      <span aria-hidden="true">{attempt.academicStatus === 'Passed' ? '✓' : '!'}</span>
+                      {attempt.academicStatus}
+                    </span>
+                  )}
+                  <span>{attempt.gradingStatus || 'Submitted'} · {formatDate(attempt.submittedAt)}</span>
+                  {attempt.aiEvaluation?.criteria?.length > 0 && (
+                    <ul>
+                      {attempt.aiEvaluation.criteria.map((criterion, criterionIndex) => (
+                        <li key={`${attempt.id}-${criterion.name}-${criterionIndex}`}>
+                          <strong>{criterion.name}: {criterion.marks} / {criterion.maximumMarks}</strong>
+                          {criterion.feedback && <p>{criterion.feedback}</p>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {attempt.aiEvaluation?.overallFeedback && <p><strong>AI feedback:</strong> {attempt.aiEvaluation.overallFeedback}</p>}
+                  {attempt.finalFeedback && <p><strong>Human feedback:</strong> {attempt.finalFeedback}</p>}
+                </li>
+              )
+            })}
+          </ol>
+        </details>
+      )}
       {submission.evaluationHistory?.length > 0 && (
         <details className="admin-progress-evaluation-history">
           <summary>Evaluation history ({submission.evaluationHistory.length})</summary>
@@ -300,7 +303,6 @@ function AssignmentSubmissionCard({ submission, saving, onSaveEvaluation, onOpen
           </ol>
         </details>
       )}
-      <SubmissionEvaluationForm submission={submission} saving={saving} onSave={onSaveEvaluation} />
     </article>
   )
 }
@@ -444,9 +446,7 @@ function StudentProgressDialog({
   error,
   onClose,
   onPrint,
-  onSaveEvaluation,
   onOpenSubmissionFile,
-  savingEvaluationIds,
   onViewCertificate,
   onDownloadCertificate,
 }) {
@@ -620,8 +620,6 @@ function StudentProgressDialog({
                             <AssignmentSubmissionCard
                               key={submission.id}
                               submission={submission}
-                              saving={Boolean(savingEvaluationIds[submission.id])}
-                              onSaveEvaluation={onSaveEvaluation}
                               onOpenFile={onOpenSubmissionFile}
                             />
                           )) : <p className="admin-progress-empty">No assignment or practical submissions are recorded for this course.</p>}
@@ -719,7 +717,6 @@ export default function AdminProgressReports({ onLogout }) {
   const [isLoadingVideoAttention, setIsLoadingVideoAttention] = useState(false)
   const [progressError, setProgressError] = useState('')
   const [isLoadingProgress, setIsLoadingProgress] = useState(false)
-  const [savingEvaluationIds, setSavingEvaluationIds] = useState({})
 
   const loadStudents = useCallback(async (page, append = false, signal) => {
     setIsLoadingStudents(true)
@@ -844,33 +841,6 @@ export default function AdminProgressReports({ onLogout }) {
     }
   }
 
-  const saveEvaluation = async (submission, evaluation) => {
-    setSavingEvaluationIds((current) => ({ ...current, [submission.id]: true }))
-    try {
-      const result = await requestAdminJson(
-        `/admin/reports/progress/submissions/${encodeURIComponent(submission.id)}/evaluation`,
-        onLogout,
-        undefined,
-        { method: 'PUT', body: evaluation },
-      )
-      const updatedSubmission = result.submission || result
-      if (!updatedSubmission.id || !Array.isArray(updatedSubmission.evaluationHistory)) {
-        throw new Error('The server did not confirm the saved evaluation history.')
-      }
-      setProgressReport((current) => current && ({
-        ...current,
-        courseProgress: current.courseProgress.map((course) => ({
-          ...course,
-          submissions: (course.submissions || []).map((item) => (
-            item.id === submission.id ? updatedSubmission : item
-          )),
-        })),
-      }))
-    } finally {
-      setSavingEvaluationIds((current) => ({ ...current, [submission.id]: false }))
-    }
-  }
-
   const openSubmissionFile = async (submission, action) => {
     const download = action === 'download'
     if (typeof submission.fileUrl !== 'string' || !submission.fileUrl.startsWith('/admin/reports/progress/submissions/')) {
@@ -983,9 +953,7 @@ export default function AdminProgressReports({ onLogout }) {
           videoAttentionError={videoAttentionError}
           loading={isLoadingProgress}
           error={progressError}
-          savingEvaluationIds={savingEvaluationIds}
           onPrint={() => window.print()}
-          onSaveEvaluation={saveEvaluation}
           onOpenSubmissionFile={openSubmissionFile}
           onViewCertificate={(certificate) => openCertificate(certificate, 'view')}
           onDownloadCertificate={(certificate) => openCertificate(certificate, 'download')}
